@@ -1,3 +1,15 @@
+# v0.1.2
+
+Enable controls for requests created before plugin installation.
+
+- Show edit, revert and fork icons for historical requests instead of a disabled “Not captured” label.
+- Rewind or fork native conversation history without requiring a plugin snapshot, keeping files unchanged and the session paused.
+- Reconstruct editable messages, assistant outputs and tool results from public history. Label the source clearly and preserve current system/tools/options unless explicitly overridden.
+- Mark historical cache estimates as unknown, since the original complete request prefix is unavailable.
+- Clear obsolete edited baselines on history-only rewind so later context cannot reappear.
+- Center the edit dialog, use a compact single-line layout for short fields and native icon buttons for add/delete/reorder actions, and simplify cache labels to percentages.
+- Add a right-side content overview with a viewport marker, click/drag navigation and keyboard scrolling.
+
 # v0.1.1
 
 Add direct per-request controls beside request-metrics statistics in stock OpenCode Desktop 2.4.2.

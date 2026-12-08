@@ -2,7 +2,8 @@ import type { OpenCodeEvent, SessionMessageInfo } from "@opencode/client"
 import type { Plugin } from "@opencode/plugin"
 import type { SessionCompaction, SessionContext, SessionHttpRequest, SessionWebSocketSend } from "@opencode/plugin/promise/session"
 import { Controls } from "./rpc"
-import { Capture, type Document, type SessionState, type WireRequest } from "./schema"
+import { Capture, type Document, type InheritedSection, type SessionState, type WireRequest } from "./schema"
+import { reconstructCapture } from "./history"
 import { appendAssistant, applyBaseline, contextCursor, documentFromContext, json, validateDocument } from "./context"
 import { createStore } from "./store"
 
@@ -120,7 +121,7 @@ export async function installCapture(ctx: Plugin.Context, options: CaptureOption
     await filterContext?.(event)
     if (!state.baseline) return
     const document = documentFromContext(event)
-    document.options = structuredClone(state.baseline.document.options)
+    if (!state.baseline.inherit?.includes("options")) document.options = structuredClone(state.baseline.document.options)
     // Running compaction rows are already projected before this hook, and keep their ID
     // when completed. The core appends its own summary instructions after this hook.
     await remember(document, state, records, event.sessionID)
@@ -166,7 +167,7 @@ export async function installCapture(ctx: Plugin.Context, options: CaptureOption
     applyBaseline(event, state, records)
     await filterContext?.(event)
     const document = documentFromContext(event)
-    if (state.baseline) document.options = structuredClone(state.baseline.document.options)
+    if (state.baseline && !state.baseline.inherit?.includes("options")) document.options = structuredClone(state.baseline.document.options)
     await remember(document, state, records, event.sessionID)
     const groups = sessions.get(event.sessionID) ?? []
     const ids = records.map((record) => record.id)
@@ -263,16 +264,9 @@ export async function installCapture(ctx: Plugin.Context, options: CaptureOption
     await notify(sessionID)
     return { sessionID, paused: true }
   }
-  const save = async (sessionID: string, captureID: string, document: Document) => {
-    const validated = validateDocument(document)
-    const capture = await store.get(sessionID, captureID)
-    await pause(sessionID)
-    await update(sessionID, (state) => {
-      state.baseline = { captureID, document: validated, originalMessageIDs: capture.originalMessageIDs }
-      state.attempts = 0
-    })
+  const prune = async (sessionID: string, selectedID: string) => {
     const records = await history(sessionID)
-    const keep = new Set([...records.map((record) => record.id), captureID])
+    const keep = new Set([...records.map((record) => record.id), selectedID])
     const retired = discarded.get(sessionID) ?? new Set<string>()
     const groups = sessions.get(sessionID) ?? []
     for (const step of groups) {
@@ -282,8 +276,35 @@ export async function installCapture(ctx: Plugin.Context, options: CaptureOption
     }
     sessions.set(sessionID, groups.filter((step) => !step.discarded))
     if (current.get(sessionID)?.discarded) current.delete(sessionID)
-    for (const id of await store.prune(sessionID, [...keep], captureID)) retired.add(id)
+    for (const id of await store.prune(sessionID, [...keep], selectedID)) retired.add(id)
     discarded.set(sessionID, retired)
+  }
+  const save = async (sessionID: string, captureID: string, document: Document, inherit?: InheritedSection[]) => {
+    const validated = validateDocument(document)
+    const capture = await store.get(sessionID, captureID)
+    await pause(sessionID)
+    await update(sessionID, (state) => {
+      state.baseline = { captureID, document: validated, originalMessageIDs: capture.originalMessageIDs,
+        ...(capture.provenance === "history" ? { inherit: inherit ?? capture.inherit ?? [] } : {}) }
+      state.attempts = 0
+    })
+    await prune(sessionID, captureID)
+    await notify(sessionID)
+    return { sessionID, paused: true }
+  }
+  const rewind = async (sessionID: string, assistantMessageID: string) => {
+    await pause(sessionID)
+    const records = await history(sessionID)
+    const selected = records.find((record) => record.id === assistantMessageID && record.type === "assistant")
+    if (!selected) throw new Error("The selected assistant is no longer in the conversation")
+    // GUI has already committed the native history cutoff. A later edited
+    // baseline would resurrect discarded messages, so drop it for native rewind.
+    if (records.at(-1)?.id !== assistantMessageID) throw new Error("Commit the conversation cutoff before clearing its request baseline")
+    await update(sessionID, (state) => {
+      delete state.baseline
+      state.attempts = 0
+    })
+    await prune(sessionID, assistantMessageID)
     await notify(sessionID)
     return { sessionID, paused: true }
   }
@@ -363,8 +384,18 @@ export async function installCapture(ctx: Plugin.Context, options: CaptureOption
   const rpc = await ctx.rpc.register(Controls, {
     list: async ({ sessionID }) => ({ captures: await store.list(sessionID), state: await store.state(sessionID) }),
     get: async ({ sessionID, captureID }) => store.get(sessionID, captureID),
+    reconstruct: async ({ sessionID, assistantMessageID, history: transcript }) => {
+      // GUI can supply the full public paginated transcript, including messages
+      // before the latest compaction that session.context no longer returns.
+      await ctx.session.get({ sessionID })
+      const existing = (await store.all(sessionID)).find((capture) => capture.assistantMessageID === assistantMessageID)
+      if (existing) return existing
+      const capture = reconstructCapture(sessionID, assistantMessageID, transcript ?? await history(sessionID))
+      await store.put(capture)
+      return capture
+    },
     pause: async ({ sessionID }) => pause(sessionID),
-    save: async ({ sessionID, captureID, document }) => save(sessionID, captureID, document),
+    save: async ({ sessionID, captureID, document, inherit }) => save(sessionID, captureID, document, inherit),
     restoreFiles: async ({ sessionID, captureID }) => {
       const capture = await store.get(sessionID, captureID)
       if (!capture.afterTree || !options.snapshots) throw new Error("No file snapshot is available for this step")
@@ -372,6 +403,7 @@ export async function installCapture(ctx: Plugin.Context, options: CaptureOption
       await options.snapshots.restore(capture.afterTree)
       return { restored: true }
     },
+    rewind: async ({ sessionID, assistantMessageID }) => rewind(sessionID, assistantMessageID),
     fork: async ({ sessionID, captureID, targetSessionID }) => {
       const capture = await store.get(sessionID, captureID)
       // GUI performs the public native fork. We only attach its edited baseline; source is untouched.
@@ -380,8 +412,9 @@ export async function installCapture(ctx: Plugin.Context, options: CaptureOption
       const records = await history(targetSessionID)
       const source = await store.state(sessionID)
       const document = source.baseline?.captureID === captureID ? source.baseline.document : capture.document
+      const inherit = source.baseline?.captureID === captureID ? source.baseline.inherit : capture.inherit
       await update(targetSessionID, (state) => {
-        state.baseline = { captureID, document, originalMessageIDs: records.map((entry) => entry.id) }
+        state.baseline = { captureID, document, originalMessageIDs: records.map((entry) => entry.id), ...(inherit ? { inherit } : {}) }
         state.attempts = 0
       })
       await notify(targetSessionID)

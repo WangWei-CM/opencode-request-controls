@@ -23,8 +23,8 @@ export default Plugin.define({
       snapshots: createSnapshots(ctx.location.directory),
       filterContext: recovery.filterContext,
       onError: () => console.warn("[request-controls] Capture could not be completed; request history may be unavailable."),
-      httpRequest: async (event, document) => rewriteHttp(event, document, !!(await controls.state(event.sessionID)).baseline),
-      webSocketSend: async (event, document) => rewriteWebSocket(event, document, !!(await controls.state(event.sessionID)).baseline),
+      httpRequest: async (event, document) => { const baseline = (await controls.state(event.sessionID)).baseline; return rewriteHttp(event, document, !!baseline && !baseline.inherit?.includes("options")) },
+      webSocketSend: async (event, document) => { const baseline = (await controls.state(event.sessionID)).baseline; return rewriteWebSocket(event, document, !!baseline && !baseline.inherit?.includes("options")) },
     })
     ready(controls)
     const compaction = await ctx.session.hook("compaction", controls.onCompaction)

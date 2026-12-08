@@ -1,6 +1,6 @@
 {
   "name": "opencode-request-controls",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Request context controls and error recovery for OpenCode Desktop, installed as a standalone plugin.",
   "type": "module",
   "license": "MIT",
@@ -31,6 +31,7 @@
     "@opencode/ai": "2.4.2",
     "@opencode/client": "2.4.2",
     "@opencode/plugin": "2.4.2",
+    "@opencode/schema": "2.4.2",
     "effect": "4.1.0",
     "zod": "^4.3.6"
   },

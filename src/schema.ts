@@ -12,6 +12,9 @@ export const Document = z.object({
 }).strict()
 export type Document = z.infer<typeof Document>
 
+export const InheritedSection = z.enum(["system", "tools", "options"])
+export type InheritedSection = z.infer<typeof InheritedSection>
+
 export const Rule = z.object({
   id: z.string().min(1),
   enabled: z.boolean(),
@@ -49,6 +52,7 @@ export const CaptureSummary = z.object({
   status: z.enum(["completed", "failed"]),
   error: z.string().optional(),
   filesAvailable: z.boolean(),
+  provenance: z.literal("history").optional(),
 }).strict()
 export type CaptureSummary = z.infer<typeof CaptureSummary>
 
@@ -59,6 +63,7 @@ export const Capture = CaptureSummary.extend({
   beforeTree: z.string().optional(),
   afterTree: z.string().optional(),
   snapshotError: z.string().optional(),
+  inherit: z.array(InheritedSection).optional(),
 }).strict()
 export type Capture = z.infer<typeof Capture>
 
@@ -68,6 +73,7 @@ export const SessionState = z.object({
     captureID: z.string(),
     document: Document,
     originalMessageIDs: z.array(z.string()),
+    inherit: z.array(InheritedSection).optional(),
     cursor: z.object({
       document: Document,
       originalMessageIDs: z.array(z.string()),

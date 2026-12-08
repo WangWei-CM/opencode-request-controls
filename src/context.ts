@@ -92,7 +92,7 @@ export function applyBaseline(context: SessionContext, state: SessionState, hist
   const source = state.baseline.cursor ?? state.baseline
   const baseline = validateDocument(source.document)
   const additions = newerMessages(context.messages, history, source.originalMessageIDs)
-  context.system = baseline.system.map((part) => decodeSystem(part))
+  if (!state.baseline.inherit?.includes("system")) context.system = baseline.system.map((part) => decodeSystem(part))
   context.messages = [...baseline.messages.map((message) => {
     const decoded = decodeMessage(message)
     // Preserve the host's provenance across saved baselines and forks. Recovery relies on
@@ -101,7 +101,7 @@ export function applyBaseline(context: SessionContext, state: SessionState, hist
     return metadata !== null && typeof metadata === "object" && !Array.isArray(metadata)
       ? { ...decoded, metadata } : decoded
   }), ...additions]
-  context.tools = Object.fromEntries(Object.entries(baseline.tools).map(([name, definition]) => {
+  if (!state.baseline.inherit?.includes("tools")) context.tools = Object.fromEntries(Object.entries(baseline.tools).map(([name, definition]) => {
     // 2.4.2's context hook edits registered executable tools only. Its public shape is
     // {description,input}; a full plain tool definition can be projected without a cast.
     if (definition !== null && typeof definition === "object" && !Array.isArray(definition) && "type" in definition) {
@@ -113,7 +113,7 @@ export function applyBaseline(context: SessionContext, state: SessionState, hist
   }))
   // Document.options is the complete provider-native wire option map, not the handful of
   // semantic overrides on this hook. The transport adapter enforces it after compilation.
-  context.options = {}
+  if (!state.baseline.inherit?.includes("options")) context.options = {}
 }
 
 /** Preserve the effective overlay across core history-window replacement, without changing

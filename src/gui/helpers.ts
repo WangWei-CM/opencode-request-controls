@@ -76,6 +76,20 @@ export interface ChangeServices {
   save(document: Document): Promise<unknown>
 }
 
+/** Rewind native history when no original request or file snapshot exists. */
+export async function rewindConversation(
+  services: Pick<ChangeServices, "pause" | "messages" | "stage" | "commit"> & { rewind(assistantID: string): Promise<unknown> },
+  assistantID: string,
+): Promise<void> {
+  await services.pause()
+  const nextID = nextMessage(await services.messages(), assistantID)
+  if (nextID) {
+    await services.stage(nextID)
+    await services.commit()
+  }
+  await services.rewind(assistantID)
+}
+
 /** Shared by Save and manual Revert. Never stage the selected assistant itself. */
 export async function changeRequest(
   services: ChangeServices,

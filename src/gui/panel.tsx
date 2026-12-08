@@ -1,11 +1,12 @@
 import { createKeyed, createLatest, usePlugin, type MountedSession, type PanelProps } from "@opencode/plugin/gui"
-import { For, Show, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { For, Show, createMemo, createSignal, createUniqueId, onCleanup, onMount, type JSX } from "solid-js"
 import { Portal } from "solid-js/web"
 import { Controls } from "../rpc"
-import type { Capture, Document } from "../schema"
-import { allMessages, changeRequest, ControlError, describeControlError, errorText, formatDocument, nextMessage, parseDocument } from "./helpers"
+import type { Capture, Document, InheritedSection, Json } from "../schema"
+import { allMessages, changeRequest, ControlError, describeControlError, errorText, formatDocument, nextMessage, parseDocument, rewindConversation } from "./helpers"
 import { text, type CopyKey } from "./i18n"
 import { DocumentEditor } from "./document-editor"
+import { ScrollOverview } from "./scroll-overview"
 
 export function RequestPanel(props: PanelProps) {
   // A host panel stays mounted while its routed session changes, including child sessions.
@@ -111,7 +112,72 @@ function CaptureLoader(props: { session: MountedSession; captureID: string } & A
   </>
 }
 
-export function RequestActions(props: { session: MountedSession; captureID: string }) {
+export function RequestActions(props: { session: MountedSession; captureID?: string; assistantMessageID: string }) {
+  return <Show when={props.captureID} keyed fallback={<HistoryActions session={props.session} assistantMessageID={props.assistantMessageID} />}>
+    {(captureID) => <CapturedActions session={props.session} captureID={captureID} />}
+  </Show>
+}
+
+function HistoryActions(props: { session: MountedSession; assistantMessageID: string }) {
+  const ctx = usePlugin()
+  const t = (key: CopyKey) => text(ctx.locale.locale(), key)
+  const [busy, setBusy] = createSignal(false)
+  const [failure, setFailure] = createSignal("")
+  const [notice, setNotice] = createSignal("")
+  const [forkID, setForkID] = createSignal<string>()
+  const [prepared, setPrepared] = createSignal<Capture>()
+  const options = { signal: ctx.signal }
+  let alive = true
+  onCleanup(() => { alive = false })
+  const rpc = () => props.session.server.client.rpc(Controls)
+  const messages = () => allMessages((page) => props.session.server.client.message.list({ sessionID: props.session.id, ...page }, options))
+  async function edit() {
+    if (busy()) return
+    setBusy(true); setFailure("")
+    try {
+      const history = await messages()
+      const capture = await rpc().reconstruct({ sessionID: props.session.id, assistantMessageID: props.assistantMessageID, history: history as unknown as Json[] }, options)
+      if (alive) setPrepared(capture)
+    } catch (error) { if (alive) setFailure(describeControlError(error, t)) }
+    finally { if (alive) setBusy(false) }
+  }
+  async function act(action: "revert" | "fork") {
+    if (busy()) return
+    setBusy(true); setFailure(""); setNotice("")
+    try {
+      if (action === "revert") {
+        await rewindConversation({
+          pause: () => rpc().pause({ sessionID: props.session.id }, options),
+          messages,
+          stage: (messageID) => props.session.server.client.session.revert.stage({ sessionID: props.session.id, messageID, files: false }, options),
+          commit: () => props.session.server.client.session.revert.commit({ sessionID: props.session.id }, options),
+          rewind: (assistantMessageID) => rpc().rewind({ sessionID: props.session.id, assistantMessageID }, options),
+        }, props.assistantMessageID)
+        if (alive) setNotice(t("historyReverted"))
+      } else {
+        let target = forkID()
+        if (!target) {
+          await rpc().pause({ sessionID: props.session.id }, options)
+          const before = nextMessage(await messages(), props.assistantMessageID)
+          target = (await props.session.server.client.session.fork({ sessionID: props.session.id, ...(before ? { before } : {}) }, options)).id
+          if (alive) setForkID(target)
+        }
+        await rpc().pause({ sessionID: target }, options)
+        if (alive) { setForkID(undefined); ctx.tabs.open({ server: props.session.server.id, id: target }, { focus: true }) }
+      }
+    } catch (error) {
+      if (alive) setFailure(describeControlError(error, t))
+    } finally { if (alive) setBusy(false) }
+  }
+  return <Show when={prepared()} keyed fallback={<>
+    <DirectActions busy={busy()} edit={() => void edit()} editHint={t("historyEdit")} revert={() => void act("revert")} fork={() => void act("fork")} />
+    <Show when={busy()}><span role="status">{t("busy")}</span></Show>
+    <Show when={failure()}><p role="alert" class="rc-error">{failure()}</p></Show>
+    <Show when={notice()}><p role="status">{notice()}</p></Show>
+  </>}>{(capture) => <CaptureEditor session={props.session} capture={capture} busy={busy()} setBusy={setBusy} refresh={() => {}} compact initialAction="edit" />}</Show>
+}
+
+function CapturedActions(props: { session: MountedSession; captureID: string }) {
   const ctx = usePlugin()
   const t = (key: CopyKey) => text(ctx.locale.locale(), key)
   const [action, setAction] = createSignal<"edit" | "revert" | "fork">()
@@ -127,11 +193,11 @@ export function RequestActions(props: { session: MountedSession; captureID: stri
   </>}>{(value) => <CaptureEditor session={props.session} capture={value} busy={busy()} setBusy={setBusy} refresh={() => {}} compact initialAction={action()} />}</Show>
 }
 
-function DirectActions(props: { busy: boolean; edit(): void; revert(): void; fork(): void }) {
+function DirectActions(props: { busy: boolean; edit?(): void; editHint?: string; revert(): void; fork(): void }) {
   const ctx = usePlugin()
   const t = (key: CopyKey) => text(ctx.locale.locale(), key)
   return <div class="rc-direct-buttons">
-    <ctx.ui.Tooltip value={t("edit")}><ctx.ui.IconButton class="rc-icon-action" icon="pencil-line" label={t("edit")} variant="ghost-muted" size="small" disabled={props.busy} onClick={props.edit} /></ctx.ui.Tooltip>
+    <ctx.ui.Tooltip value={props.editHint ?? t("edit")}><ctx.ui.IconButton class="rc-icon-action" icon="pencil-line" label={t("edit")} variant="ghost-muted" size="small" disabled={props.busy || !props.edit} onClick={props.edit} /></ctx.ui.Tooltip>
     <ctx.ui.Tooltip value={t("revertShort")}><ctx.ui.IconButton class="rc-icon-action" icon="reset" label={t("revertShort")} variant="ghost-muted" size="small" disabled={props.busy} onClick={props.revert} /></ctx.ui.Tooltip>
     <ctx.ui.Tooltip value={t("forkShort")}><ctx.ui.IconButton class="rc-icon-action" icon="fork" label={t("forkShort")} variant="ghost-muted" size="small" disabled={props.busy} onClick={props.fork} /></ctx.ui.Tooltip>
   </div>
@@ -139,13 +205,20 @@ function DirectActions(props: { busy: boolean; edit(): void; revert(): void; for
 
 function EditDialog(props: { close(): void; children: JSX.Element }) {
   const ctx = usePlugin()
+  const [body, setBody] = createSignal<HTMLDivElement>()
+  const bodyID = `rc-edit-body-${createUniqueId()}`
   let dialog!: HTMLDialogElement
   onMount(() => dialog.showModal())
   onCleanup(() => dialog.close())
   return <Portal><dialog ref={dialog} class="request-controls rc-edit-dialog" aria-label={text(ctx.locale.locale(), "edit")}
     onCancel={(event) => { event.preventDefault(); props.close() }}>
-    <header class="rc-header"><h2>{text(ctx.locale.locale(), "edit")}</h2><button type="button" onClick={props.close}>{text(ctx.locale.locale(), "close")}</button></header>
-    {props.children}
+    <header class="rc-header"><h2>{text(ctx.locale.locale(), "edit")}</h2>
+      <ctx.ui.Tooltip value={text(ctx.locale.locale(), "close")}><ctx.ui.IconButton class="rc-icon-action" icon="close" label={text(ctx.locale.locale(), "close")} variant="ghost-muted" size="small" onClick={props.close} /></ctx.ui.Tooltip>
+    </header>
+    <div class="rc-dialog-workspace">
+      <div ref={setBody} id={bodyID} class="rc-dialog-scroll">{props.children}</div>
+      <ScrollOverview target={body()} />
+    </div>
   </dialog></Portal>
 }
 
@@ -156,6 +229,8 @@ function CaptureEditor(props: { session: MountedSession; capture: Capture; compa
   const [draft, setDraft] = createSignal(original)
   const [saved, setSaved] = createSignal(original)
   const [restore, setRestore] = createSignal(props.capture.filesAvailable)
+  const [inherit, setInherit] = createSignal<InheritedSection[]>(props.capture.inherit ?? [])
+  const [savedInherit, setSavedInherit] = createSignal<InheritedSection[]>(props.capture.inherit ?? [])
   const busy = () => props.busy
   const setBusy = (value: boolean) => props.setBusy(value)
   const [failure, setFailure] = createSignal("")
@@ -192,13 +267,15 @@ function CaptureEditor(props: { session: MountedSession; capture: Capture; compa
         restore: () => rpc().restoreFiles(input, options),
         stage: (messageID) => props.session.server.client.session.revert.stage({ sessionID: input.sessionID, messageID, files: false }, options),
         commit: () => props.session.server.client.session.revert.commit({ sessionID: input.sessionID }, options),
-        save: (document) => rpc().save({ ...input, document }, options),
+        save: (document) => rpc().save({ ...input, document, ...(props.capture.provenance === "history" ? { inherit: kind === "revert" ? props.capture.inherit ?? [] : inherit() } : {}) }, options),
       }, props.capture.assistantMessageID, document, !withoutFiles && restore())
       if (!alive || ctx.signal.aborted) return
       const formatted = formatDocument(document)
       setDraft(formatted)
       setSaved(formatted)
-      setNotice(t(kind === "save" ? "saved" : "reverted"))
+      if (kind === "revert") setInherit(props.capture.inherit ?? [])
+      setSavedInherit([...inherit()])
+      setNotice(t(kind === "save" ? "saved" : props.capture.provenance === "history" ? "historyReverted" : "reverted"))
     } catch (error) {
       if (!alive || ctx.signal.aborted) return
       setFailure(describe(error))
@@ -249,19 +326,39 @@ function CaptureEditor(props: { session: MountedSession; capture: Capture; compa
   const editor = () => (
     <article class="rc-capture" aria-busy={busy()}>
       <div class="rc-muted rc-identifiers"><code>{props.capture.assistantMessageID}</code></div>
+      <Show when={props.capture.provenance === "history"}>
+        <p class="rc-muted">{t("historyReconstructed")}</p>
+        <div class="rc-history-inherit">
+          <span>{t("historyInherit")}</span>
+          <For each={(["system", "tools", "options"] as const)}>{(section) => <label class="rc-check"><input type="checkbox" checked={inherit().includes(section)} disabled={busy()}
+            onChange={(event) => setInherit((current) => event.currentTarget.checked ? [...current.filter((item) => item !== section), section] : current.filter((item) => item !== section))} />
+            <span>{t(section === "system" ? "tabSystem" : section === "tools" ? "tabTools" : "tabOptions")}</span>
+          </label>}</For>
+        </div>
+      </Show>
       <Show when={props.capture.error}><details class="rc-evidence"><summary>{t("requestError")}</summary><pre>{props.capture.error}</pre></details></Show>
       <div class="rc-field">
-        <span class="rc-label-row">{t("editor")} <Show when={draft() !== saved()}><span class="rc-badge">{t("dirty")}</span></Show></span>
-        <DocumentEditor value={draft()} onChange={setDraft} busy={busy()} />
+        <span class="rc-label-row">{t("editor")} <Show when={draft() !== saved() || JSON.stringify(inherit()) !== JSON.stringify(savedInherit())}><span class="rc-badge">{t("dirty")}</span></Show></span>
+        <DocumentEditor value={draft()} onChange={(value) => {
+          if (props.capture.provenance === "history") {
+            try {
+              const next = parseDocument(value)
+              let previous: Document
+              try { previous = parseDocument(draft()) } catch { previous = props.capture.document }
+              setInherit((current) => current.filter((section) => JSON.stringify(previous[section]) === JSON.stringify(next[section])))
+            } catch { /* Keep raw JSON and inheritance until it can be parsed. */ }
+          }
+          setDraft(value)
+        }} busy={busy()} unknownCache={props.capture.provenance === "history"} />
       </div>
-      <div class="rc-actions"><button type="button" disabled={busy() || draft() === original} onClick={() => setDraft(original)}>{t("resetDraft")}</button></div>
+      <div class="rc-actions"><button type="button" disabled={busy() || (draft() === original && JSON.stringify(inherit()) === JSON.stringify(props.capture.inherit ?? []))} onClick={() => { setDraft(original); setInherit(props.capture.inherit ?? []) }}>{t("resetDraft")}</button></div>
       <p class="rc-warning">{t("destructive")}</p>
       <label class="rc-check"><input type="checkbox" checked={restore()} disabled={busy() || !props.capture.filesAvailable} onChange={(event) => setRestore(event.currentTarget.checked)} /><span>{t("restore")}</span></label>
       <Show when={!props.capture.filesAvailable}><p class="rc-muted">{t("noSnapshot")}</p></Show>
       <Show when={props.capture.snapshotError}><p class="rc-muted">{props.capture.snapshotError}</p></Show>
       <div class="rc-actions">
         <button class="rc-primary" type="button" disabled={busy()} onClick={() => void change("save")}>{t("save")}</button>
-        <button type="button" disabled={busy()} onClick={() => void change("revert")}>{t("revert")}</button>
+        <button type="button" disabled={busy()} onClick={() => void change("revert")}>{t(props.capture.provenance === "history" ? "historyReset" : "revert")}</button>
       </div>
       <Show when={busy()}><p role="status">{t("busy")}</p></Show>
       <Show when={failure()}><p class="rc-error" role="alert">{failure()}</p></Show>

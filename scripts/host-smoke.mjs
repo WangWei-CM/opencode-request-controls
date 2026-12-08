@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url"
 import { setTimeout as delay } from "node:timers/promises"
 import { OpenCode } from "@opencode/client"
 import { Controls } from "../dist/rpc.js"
-import { allMessages } from "../src/gui/helpers.ts"
+import { allMessages, rewindConversation } from "../src/gui/helpers.ts"
 
 const plugin = path.resolve(process.env.OPENCODE_TEST_PLUGIN || fileURLToPath(new URL("..", import.meta.url)))
 const root = await mkdtemp(path.join(process.env.OPENCODE_TEST_ROOT || process.env.TEMP || os.tmpdir(), "request-controls-stock-"))
@@ -176,7 +176,38 @@ try {
   const parentRequest = requests.slice(startParent).find((request) => !JSON.stringify(request).includes("trigger-child-recovery"))
   assert.ok(!JSON.stringify(parentRequest).includes("fixture-retry-error"))
   assert.ok(!JSON.stringify(parentRequest).includes('state=\\"error\\"'))
-  const result = { hostVersion: info.version, plugin, sessionID: session.id, captures: (await rpc.list({ sessionID: session.id }, options)).captures.length, requests: requests.length, checks: ["stock plugin activation", "wire capture", "post-output context", "file restore", "canonical truncation", "save pauses", "resume", "deleted system/messages/tools/default options stay deleted", "fork request preserves edited baseline and shares workspace", "compaction preserves edits and accepts new input", "native retries grouped into one step", "settings persistence", "original-error retry before replacement", "child failure report removed from parent request"], root }
+  const legacy = await client.session.fork({ sessionID: session.id })
+  const transcript = await allMessages((page) => client.message.list({ sessionID: legacy.id, ...page }))
+  const oldReply = transcript.find((message) => message.type === "assistant")
+  assert.ok(oldReply)
+  assert.equal((await rpc.list({ sessionID: legacy.id }, options)).captures.length, 0)
+  const rebuilt = await rpc.reconstruct({ sessionID: legacy.id, assistantMessageID: oldReply.id, history: transcript }, options)
+  assert.equal(rebuilt.provenance, "history")
+  assert.equal(rebuilt.filesAvailable, false)
+  assert.deepEqual(rebuilt.wire, [])
+  assert.equal(JSON.stringify(rebuilt.document).includes(oldReply.content[0].text), true)
+  const filesBeforeRewind = await readFile(path.join(workspace, "example.txt"), "utf8")
+  await rewindConversation({
+    pause: () => rpc.pause({ sessionID: legacy.id }, options),
+    messages: () => allMessages((page) => client.message.list({ sessionID: legacy.id, ...page })),
+    stage: (messageID) => client.session.revert.stage({ sessionID: legacy.id, messageID, files: false }),
+    commit: () => client.session.revert.commit({ sessionID: legacy.id }),
+    rewind: (assistantMessageID) => rpc.rewind({ sessionID: legacy.id, assistantMessageID }, options),
+  }, oldReply.id)
+  assert.equal((await client.session.context({ sessionID: legacy.id })).at(-1).id, oldReply.id)
+  assert.equal((await rpc.list({ sessionID: legacy.id }, options)).state.paused, true)
+  assert.equal(await readFile(path.join(workspace, "example.txt"), "utf8"), filesBeforeRewind)
+  const legacyDocument = { ...rebuilt.document, messages: [{ role: "user", content: [{ type: "text", text: "historical-edit-sentinel" }] }] }
+  await rpc.save({ sessionID: legacy.id, captureID: rebuilt.id, document: legacyDocument, inherit: ["system", "tools", "options"] }, options)
+  await rpc.resume({ sessionID: legacy.id }, options)
+  await until(() => rpc.list({ sessionID: legacy.id }, options), (value) => value.captures.some((capture) => capture.id !== rebuilt.id), "historical edit resume")
+  const legacyBody = requests.find((body) => JSON.stringify(body).includes("historical-edit-sentinel"))
+  assert.ok(legacyBody)
+  assert.equal(legacyBody.temperature, 0.73)
+  assert.ok(legacyBody.tools.length > 0)
+  assert.equal(legacyBody.messages.some((message) => message.role === "system"), true)
+  assert.equal(JSON.stringify(legacyBody).includes("First fixture input"), false)
+  const result = { hostVersion: info.version, plugin, sessionID: session.id, captures: (await rpc.list({ sessionID: session.id }, options)).captures.length, requests: requests.length, checks: ["stock plugin activation", "wire capture", "post-output context", "file restore", "canonical truncation", "save pauses", "resume", "deleted system/messages/tools/default options stay deleted", "fork request preserves edited baseline and shares workspace", "compaction preserves edits and accepts new input", "native retries grouped into one step", "settings persistence", "original-error retry before replacement", "child failure report removed from parent request", "historical request reconstruction", "history-only rewind keeps files", "historical edits preserve current configuration"], root }
   await writeFile(path.join(root, "result.json"), JSON.stringify(result, null, 2))
   console.log(JSON.stringify(result, null, 2))
 } finally {

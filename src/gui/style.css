@@ -7,7 +7,7 @@
   color: var(--rc-text);
   font: inherit;
   font-size: 13px;
-  line-height: 1.55;
+  line-height: 1.45;
   min-width: 0;
 }
 .request-controls *, .request-controls *::before, .request-controls *::after { box-sizing: border-box; }
@@ -28,6 +28,8 @@
 }
 .request-controls button:not(.rc-icon-action):hover:not(:disabled) { background: color-mix(in srgb, currentColor 8%, transparent); }
 .request-controls button.rc-primary { border-color: var(--rc-accent); font-weight: 600; }
+.request-controls .rc-icon-action { flex: none; border: 0; box-shadow: none; }
+.request-controls .rc-icon-action:not(:hover):not(:active):not([aria-pressed="true"]) { background: transparent; }
 .request-controls :disabled { opacity: .5; cursor: not-allowed; }
 .request-controls :focus-visible { outline: 2px solid var(--rc-accent); outline-offset: 3px; }
 .request-controls input:not([type="checkbox"]), .request-controls textarea, .request-controls select {
@@ -43,8 +45,8 @@
 .request-controls input[type="checkbox"] { flex: none; width: 16px; height: 16px; accent-color: var(--rc-accent); margin-top: 3px; }
 .request-controls fieldset { min-width: 0; }
 .request-controls .rc-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
-.request-controls .rc-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.request-controls .rc-field { display: flex; flex-direction: column; gap: 5px; margin: 14px 0; min-width: 0; }
+.request-controls .rc-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.request-controls .rc-field { display: flex; flex-direction: column; gap: 4px; margin: 10px 0; min-width: 0; }
 .request-controls .rc-check { display: flex; align-items: flex-start; gap: 8px; margin: 12px 0; cursor: pointer; }
 .request-controls .rc-label-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .request-controls .rc-badge { border: 1px solid var(--rc-border); border-radius: 4px; padding: 1px 6px; font-size: 11px; }
@@ -65,19 +67,30 @@
 .request-controls .rc-editor-tabs { display: flex; flex-wrap: wrap; gap: 3px; border-bottom: 1px solid var(--rc-border); margin-top: 8px; padding-bottom: 6px; }
 .request-controls .rc-editor-tabs button { border: 0; border-radius: 4px; }
 .request-controls .rc-editor-tabs [aria-selected="true"] { background: color-mix(in srgb, var(--rc-accent) 12%, transparent); color: var(--rc-accent); }
-.request-controls .rc-document-item { padding: 12px 0; border-bottom: 1px solid var(--rc-border); }
-.request-controls .rc-json-field { margin: 10px 0; min-width: 0; }
-.request-controls .rc-field-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 5px; }
-.request-controls .rc-cache-estimate { flex: none; font: 11px var(--font-family-mono, monospace); color: var(--rc-accent); padding: 2px 0; min-width: 43px; }
-.request-controls .rc-field-name { flex: 1; font-family: var(--font-family-mono, monospace); }
-.request-controls .rc-field-toolbar input.rc-field-key { flex: 1; width: 90px; min-width: 50px; border: 0; padding: 4px; font-family: var(--font-family-mono, monospace); }
-.request-controls .rc-field-toolbar select.rc-field-type { width: auto; padding: 3px; font-size: 11px; }
-.request-controls .rc-small-action, .request-controls .rc-item-order button { font-size: 11px; min-height: 26px; padding: 3px 6px; }
-.request-controls .rc-nested-fields { padding-inline-start: 12px; border-inline-start: 1px solid var(--rc-border); }
-.request-controls .rc-text-value { min-height: 64px; font-family: var(--font-family-mono, ui-monospace, monospace); font-size: 12px; line-height: 1.5; white-space: pre-wrap; }
-.request-controls .rc-item-order { display: flex; gap: 5px; margin-top: 5px; }
-.request-controls .rc-cache-legend { margin: 8px 0; }
-.request-controls.rc-edit-dialog { width: min(960px, calc(100vw - 32px)); max-height: 88vh; overflow: auto; padding: 20px; border: 1px solid var(--rc-border); border-radius: 8px; color: var(--rc-text); background: var(--background-stronger, var(--background-base, Canvas)); }
+.request-controls .rc-document-item { padding: 5px 0; border-bottom: 1px solid var(--rc-border); }
+.request-controls .rc-json-field { margin: 5px 0; min-width: 0; }
+.request-controls .rc-field-toolbar { display: flex; flex-wrap: nowrap; align-items: center; gap: 4px; margin-bottom: 3px; min-width: 0; }
+.request-controls .rc-cache-estimate { flex: none; font: 11px var(--font-family-mono, monospace); color: var(--rc-accent); padding: 2px 0; min-width: 29px; }
+.request-controls .rc-field-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-family-mono, monospace); }
+.request-controls .rc-field-toolbar input.rc-field-key { flex: 0 1 110px; width: 110px; min-width: 36px; max-width: 28%; border: 0; padding: 3px; font-family: var(--font-family-mono, monospace); }
+.request-controls .rc-field-toolbar .rc-scalar-value { flex: 1 1 100px; width: 100px; min-width: 38px; padding: 3px 5px; font: 12px/1.4 var(--font-family-mono, ui-monospace, monospace); }
+.request-controls .rc-field-toolbar select.rc-field-type { flex: 0 1 68px; width: 68px; min-width: 44px; padding: 2px; font-size: 11px; }
+.request-controls .rc-field-actions, .request-controls .rc-section-actions { display: flex; flex: none; align-items: center; gap: 2px; }
+.request-controls .rc-field-actions { margin-inline-start: auto; }
+.request-controls .rc-section-actions { justify-content: flex-end; margin-block: 2px; }
+.request-controls .rc-nested-fields { padding-inline-start: 10px; border-inline-start: 1px solid var(--rc-border); min-width: 0; }
+.request-controls .rc-text-value { display: block; min-height: 50px; overflow: hidden; resize: none; padding: 5px 7px; font-family: var(--font-family-mono, ui-monospace, monospace); font-size: 12px; line-height: 1.45; white-space: pre-wrap; }
+.request-controls .rc-raw-editor { display: block; overflow: hidden; resize: none; white-space: pre-wrap; overflow-wrap: anywhere; }
+.request-controls .rc-cache-legend { margin: 5px 0; }
+.request-controls.rc-edit-dialog { position: fixed; inset: 0; margin: auto; width: min(960px, calc(100vw - 32px)); max-width: calc(100vw - 32px); height: min(880px, calc(100vh - 32px)); height: min(880px, calc(100dvh - 32px)); max-height: calc(100dvh - 32px); min-height: 0; overflow: hidden; padding: 14px; border: 1px solid var(--rc-border); border-radius: 8px; color: var(--rc-text); background: var(--background-stronger, var(--background-base, Canvas)); }
+.request-controls.rc-edit-dialog[open] { display: flex; flex-direction: column; gap: 10px; }
+.request-controls.rc-edit-dialog > .rc-header { flex: none; }
+.request-controls .rc-dialog-workspace { display: grid; grid-template-columns: minmax(0, 1fr) 72px; gap: 10px; flex: 1; min-height: 0; min-width: 0; }
+.request-controls .rc-dialog-scroll { min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; padding-inline-end: 5px; scrollbar-width: thin; }
+.request-controls .rc-scroll-overview { position: relative; min-height: 0; overflow: hidden; border-inline-start: 1px solid var(--rc-border); background: color-mix(in srgb, currentColor 2%, transparent); cursor: pointer; touch-action: none; user-select: none; }
+.request-controls .rc-scroll-overview canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.request-controls .rc-overview-viewport { position: absolute; inset-inline: 0; min-height: 18px; border: 1px solid color-mix(in srgb, var(--rc-accent) 48%, transparent); border-radius: 2px; background: color-mix(in srgb, var(--rc-accent) 12%, transparent); pointer-events: none; }
+.request-controls .rc-scroll-overview:hover .rc-overview-viewport, .request-controls .rc-scroll-overview:focus-visible .rc-overview-viewport { background: color-mix(in srgb, var(--rc-accent) 20%, transparent); }
 .request-controls.rc-edit-dialog::backdrop { background: #0006; }
 .request-controls.rc-settings { padding: 24px; max-width: 860px; width: 100%; margin-inline: auto; }
 .request-controls .rc-form-body { border: 0; padding: 0; margin: 0; }
@@ -90,4 +103,13 @@
   .request-controls.rc-settings, .request-controls.rc-panel { padding: 12px; }
   .request-controls .rc-rule { padding-inline: 10px; }
   .request-controls .rc-json { min-height: 260px; }
+  .request-controls.rc-edit-dialog { width: calc(100vw - 16px); max-width: calc(100vw - 16px); height: calc(100vh - 16px); height: calc(100dvh - 16px); max-height: calc(100dvh - 16px); padding: 9px; }
+  .request-controls .rc-dialog-workspace { grid-template-columns: minmax(0, 1fr) 32px; gap: 5px; }
+  .request-controls .rc-dialog-scroll { padding-inline-end: 2px; }
+  .request-controls .rc-nested-fields { padding-inline-start: 7px; }
+  .request-controls .rc-field-toolbar { gap: 3px; }
+  .request-controls .rc-field-toolbar input.rc-field-key { flex-basis: 68px; width: 68px; }
+  .request-controls .rc-field-toolbar select.rc-field-type { flex-basis: 52px; width: 52px; }
+  .request-controls .rc-field-actions { gap: 0; }
 }
+.request-controls .rc-history-inherit { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-bottom: 12px; font-size: 12px; }

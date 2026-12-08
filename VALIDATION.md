@@ -16,6 +16,8 @@ For v0.1.0, the Windows run on 2026-12-08 completed with **87 passed, 1 skipped,
 
 The v0.1.1 editor update passed **112 tests, 1 skipped, 0 failed**, TypeScript checking, and the production build. Its 25 cache-estimate cases cover ordered prefixes, Unicode weighting, field paths, insertions/deletions, and the special handling of provider options.
 
+The v0.1.2 suite passed **133 tests, 1 skipped, 0 failed**, TypeScript checking, and a production build on 2026-12-08. It adds historical-message reconstruction (including tool results, attachments, and compaction boundaries), native history-only rewind, inherited configuration, and explicit removal of inherited defaults. Historical drafts carry `provenance: "history"` and have no wire evidence or file snapshot.
+
 ## Installed server integration
 
 `scripts/host-smoke.mjs` starts the stock executable with isolated configuration, database, cache, state, home and workspace directories. A loopback OpenAI-compatible fixture supplies deterministic responses. No actual provider account or credential is used.
@@ -26,11 +28,17 @@ The script checks actual plugin activation and RPC, recorded request bodies, pos
 
 With `OPENCODE_TEST_METRICS` pointing to the installed request-metrics source directory, the same suite loads both plugins. On 2026-12-08 all 14 checks also passed with request-metrics enabled. Request controls does not bypass that plugin's cache guard: resumed model requests still follow its admission and cooldown rules.
 
+The v0.1.2 stock-host run passed all **17 checks** with both plugins loaded. The extra cases reconstruct an unrecorded native fork, rewind its history without changing files, and resume an edited historical message while retaining current system instructions, executable tools, and provider defaults. The test ran on a separate Windows desktop with isolated state and a local model fixture.
+
 ## GUI interaction
 
 `bun run test:gui` loads the real GUI plugin setup against an isolated mock host. Python Playwright checks the editor, actual file-restore error display, preserved drafts, conversation-only fallback, paginated history truncation, child-session routing, language switching, settings persistence, and mobile layout. It requires an existing Python Playwright and Chromium installation.
 
 The direct-action run additionally uses request-metrics' real `Annotations` component (`OPENCODE_TEST_METRICS`): exact request matching, inline edit dialogs, direct revert/fork, missing-capture state, enabling/disabling metrics, child routing, and non-overlapping card layout. Action icons are supplied by the host GUI SDK (`pencil-line`, `reset`, and `fork`, `ghost-muted` style).
+
+Historical-request GUI cases verify three enabled icons, native rewind/fork without a file snapshot, lazy reconstruction only on Edit, inherited system/tools/options, explicit overrides including empty tools, saved edits, and unknown cache percentages. No original request is fabricated for an unrecorded call.
+
+The final v0.1.2 GUI run passed those cases plus centered dialog geometry at 900×1100 and 390×844, verified native add/trash/reorder icons, single-line discriminator fields, percentage-only estimates, and content-overview click/drag scrolling with synchronized ARIA values. All GUI checks ran headlessly on the separate test desktop; no foreground Desktop instance was launched.
 
 Structured-editor checks cover tab switching, string escaping, retained typing focus, numeric values, invalid raw JSON retained for correction, and cache estimates increasing with the unchanged prefix. Estimates use scalar content length, not an actual provider tokenizer or measured cache result.
 

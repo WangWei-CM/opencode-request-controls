@@ -2,7 +2,7 @@ import { createMemo, createSignal, For, Show, type JSX } from "solid-js"
 import { render } from "solid-js/web"
 import { Command, Panel, SettingsPage, Slot, Style, type Context, type MountedSession, type PanelProps, type UiIconButtonProps } from "@opencode/plugin/gui"
 import plugin from "../../gui"
-import type { Capture, Settings } from "../../schema"
+import type { Capture, Json, Settings } from "../../schema"
 import { installContext } from "./public-sdk"
 import { Annotations } from "./metrics"
 
@@ -24,15 +24,34 @@ const captures: Record<string, Capture> = Object.fromEntries(["main", "child"].m
 const older: Capture = { ...structuredClone(captures.main), id: "capture-main-older", assistantMessageID: "old-assistant", created: captures.main.created - 1000 }
 older.document.messages = [{ role: "user", content: [{ type: "text", text: "Question older" }] }]
 const sessionCaptures = (sessionID: string) => sessionID === "main" ? [older, captures.main] : [captures[sessionID]]
+// Reconstructed requests can be fetched without changing the native-history action fixture.
+const historyCaptures = new Map<string, Capture>()
+const historyKey = (sessionID: string, captureID: string) => JSON.stringify([sessionID, captureID])
 let settings: Settings = { enabled: true, rules: [] }
 const paused = new Set<string>()
 const record = (method: string, input: unknown) => { calls.push({ method, input: JSON.parse(JSON.stringify(input)) }) }
 const notify = (event: string, data: unknown) => listeners.get(event)?.forEach((handler) => handler({ data }))
 const rpc = {
   list: async (input: { sessionID: string }) => ({ captures: sessionCaptures(input.sessionID), state: { paused: paused.has(input.sessionID), attempts: 0, suppressReports: [], wakeIDs: [] } }),
-  get: async (input: { sessionID: string; captureID: string }) => structuredClone(sessionCaptures(input.sessionID).find((value) => value.id === input.captureID)!),
+  get: async (input: { sessionID: string; captureID: string }) => structuredClone(sessionCaptures(input.sessionID).find((value) => value.id === input.captureID) ?? historyCaptures.get(historyKey(input.sessionID, input.captureID))!),
+  reconstruct: async (input: { sessionID: string; assistantMessageID: string; history?: Json[] }) => {
+    record("reconstruct", input)
+    const capture: Capture = {
+      id: input.assistantMessageID, sessionID: input.sessionID, assistantMessageID: input.assistantMessageID,
+      created: 1, model: { providerID: "fixture", id: "model" }, status: "completed", provenance: "history", filesAvailable: false,
+      document: {
+        version: 1, system: [],
+        messages: [{ role: "user", content: [{ type: "text", text: `Question history ${input.sessionID}` }] }],
+        tools: {}, options: {},
+      },
+      wire: [], originalMessageIDs: ["history-user"], inherit: ["system", "tools", "options"],
+    }
+    historyCaptures.set(historyKey(input.sessionID, capture.id), capture)
+    return structuredClone(capture)
+  },
   pause: async (input: { sessionID: string }) => { record("pause", input); paused.add(input.sessionID); return { ...input, paused: true } },
   resume: async (input: { sessionID: string }) => { record("resume", input); paused.delete(input.sessionID); return { ...input, paused: false } },
+  rewind: async (input: { sessionID: string; assistantMessageID: string }) => { record("rewind", input); paused.add(input.sessionID); return { sessionID: input.sessionID, paused: true } },
   restoreFiles: async (input: unknown) => { record("restoreFiles", input); throw new Error("git restore failed: fixture index.lock exists") },
   save: async (input: unknown) => { record("save", input); return { sessionID: "main", paused: true } },
   fork: async (input: unknown) => { record("fork-baseline", input); return { sessionID: "fork", paused: true } },
@@ -48,20 +67,41 @@ const rpc = {
 }
 const client = {
   rpc: () => rpc,
-  message: { list: async (input: { cursor?: string; order?: string }) => {
+  message: { list: async (input: { sessionID: string; cursor?: string; order?: string }) => {
     if (input.cursor && input.order) throw new Error("Cursor cannot be combined with order")
     record("message.list", input)
     return input.cursor
       ? { data: [{ id: "a-next", type: "user" }], cursor: {} }
-      : { data: [{ id: "z-assistant", type: "assistant" }], cursor: { next: "second-page" } }
+      : { data: [
+        { id: "history-user", type: "user" },
+        // This old assistant has no capture, but still has a native rewind/fork boundary.
+        { id: "uncaptured", type: "assistant" },
+        { id: "uncaptured-next", type: "user" },
+        ...(input.sessionID === "main" ? [{ id: "old-assistant", type: "assistant" }] : []),
+        { id: "z-assistant", type: "assistant" },
+      ], cursor: { next: "second-page" } }
   } },
   session: {
     revert: {
       stage: async (input: unknown) => { record("stage", input) },
       commit: async (input: unknown) => { record("commit", input) },
     },
-    fork: async (input: unknown) => { record("fork", input); return { id: "fork" } },
+    fork: async (input: { sessionID: string; before?: string }) => { record("fork", input); return { id: input.before === "uncaptured-next" ? "fork-history" : "fork" } },
   },
+}
+
+// Artwork copied from the host SDK's packages/ui/src/icons/catalog.ts.
+const iconArtwork: Record<string, { viewBox: string; body: string }> = {
+  "pencil-line": { viewBox: "0 0 20 20", body: '<path d="M9.58301 17.9166H17.9163M17.9163 5.83325L14.1663 2.08325L2.08301 14.1666V17.9166H5.83301L17.9163 5.83325Z" stroke="currentColor" stroke-linecap="square"/>' },
+  reset: { viewBox: "0 0 16 16", body: '<path d="M2.5 6.5H12.5C13.0523 6.5 13.5 6.94772 13.5 7.5V10.5C13.5 11.0523 13.0523 11.5 12.5 11.5H8.5M5.5 9.5L2.5 6.5L5.5 3.5" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>' },
+  fork: { viewBox: "0 0 16 16", body: '<path d="M8.39211 13.5L8.39211 8.10506C8.39211 8.03787 8.36505 7.9735 8.31705 7.92648L2.77783 2.50007M6.77783 2.50007L2.77783 2.50007L2.77783 6.50007M13.5002 6.50007L13.5002 2.50007L9.5002 2.50007M13.5002 2.50007L10 6" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>' },
+  plus: { viewBox: "0 0 16 16", body: '<path d="M8 2.5V8M8 8V13.5M8 8H2.5M8 8H13.5" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>' },
+  trash: { viewBox: "0 0 16 16", body: '<path d="M5.5 4.5H2.5L4 14.5H12L13.5 4.5H10.5M5.5 4.5V1.5H10.5V4.5M5.5 4.5H10.5M6.5 11.5L6 7M9.5 11.5L10 7" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>' },
+  "arrow-up": { viewBox: "0 0 16 16", body: '<path d="M8 12.5V3.5M11.5 7L8 3.5L4.5 7" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>' },
+  "chevron-down": { viewBox: "0 0 16 16", body: '<g transform="rotate(180 8 8)"><path d="M4.5 9.5L8 6.5L11.5 9.5" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/></g>' },
+  close: { viewBox: "0 0 16 16", body: '<path d="M4.5 11.5L8 8M8 8L11.5 4.5M8 8L4.5 4.5M8 8L11.5 11.5" stroke-linecap="round" stroke="currentColor"/>' },
+  stop: { viewBox: "0 0 16 16", body: '<path d="M13 3H3V13H13V3Z" fill="currentColor"/>' },
+  "chevron-double-right": { viewBox: "0 0 20 20", body: '<path d="M11.6654 13.3346L14.9987 10.0013L11.6654 6.66797M5.83203 13.3346L9.16536 10.0013L5.83203 6.66797" stroke="currentColor" stroke-linecap="square"/>' },
 }
 
 function Fixture() {
@@ -85,13 +125,9 @@ function Fixture() {
     layout: { open: () => setPage("panel"), state: () => "visible", settings: () => setPage("settings") },
     tabs: { open: (input: unknown) => record("tabs.open", input) },
     ui: {
-      IconButton: (props: UiIconButtonProps) => <button class={props.class} type="button" aria-label={props.label} title={props.label} disabled={props.disabled} onClick={props.onClick}>
-        <svg width="16" height="16" viewBox={props.icon === "pencil-line" ? "0 0 20 20" : "0 0 16 16"} fill="none" aria-hidden="true">
-          <path stroke="currentColor" d={props.icon === "pencil-line"
-            ? "M9.58301 17.9166H17.9163M17.9163 5.83325L14.1663 2.08325L2.08301 14.1666V17.9166H5.83301L17.9163 5.83325Z"
-            : props.icon === "reset" ? "M2.5 6.5H12.5C13.0523 6.5 13.5 6.94772 13.5 7.5V10.5C13.5 11.0523 13.0523 11.5 12.5 11.5H8.5M5.5 9.5L2.5 6.5L5.5 3.5"
-            : "M8.39211 13.5L8.39211 8.10506C8.39211 8.03787 8.36505 7.9735 8.31705 7.92648L2.77783 2.50007M6.77783 2.50007L2.77783 2.50007L2.77783 6.50007M13.5002 6.50007L13.5002 2.50007L9.5002 2.50007M13.5002 2.50007L10 6"} />
-        </svg>
+      IconButton: (props: UiIconButtonProps) => <button class={props.class} type="button" aria-label={props.label} title={props.label} disabled={props.disabled} onClick={props.onClick}
+        data-fixture-icon={props.icon} data-fixture-variant={props.variant} data-fixture-size={props.size}>
+        <svg width="16" height="16" viewBox={iconArtwork[props.icon]?.viewBox} fill="none" aria-hidden="true" innerHTML={iconArtwork[props.icon]?.body ?? ""} />
       </button>,
       Tooltip: (props: { children: JSX.Element }) => props.children,
     },

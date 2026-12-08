@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { defaultSettings, type Document } from "../src/schema"
 import {
   allMessages, changeRequest, ControlError, describeControlError, draftRule, formatDocument, moveItem,
-  nextMessage, parseDocument, settingsFromDraft, SettingsError, type ChangeServices,
+  nextMessage, parseDocument, rewindConversation, settingsFromDraft, SettingsError, type ChangeServices,
 } from "../src/gui/helpers"
 import { en, text, zh } from "../src/gui/i18n"
 
@@ -63,6 +63,17 @@ function services(events: string[], overrides: Partial<ChangeServices> = {}): Ch
 }
 
 describe("save and manual-revert sequencing", () => {
+  test("history-only rewind truncates natively and clears the plugin overlay without restoring files", async () => {
+    const events: string[] = []
+    await rewindConversation({ ...services(events), rewind: async (id) => { events.push(`rewind:${id}`) } }, "z-selected")
+    expect(events).toEqual(["pause", "messages", "stage:a-next", "commit", "rewind:z-selected"])
+  })
+  test("history-only rewind never clears an overlay after native commit fails", async () => {
+    const events: string[] = []
+    await expect(rewindConversation({ ...services(events, { commit: async () => { throw new Error("commit failed") } }),
+      rewind: async () => { events.push("rewind") } }, "z-selected")).rejects.toThrow("commit failed")
+    expect(events).toEqual(["pause", "messages", "stage:a-next"])
+  })
   test("pauses, restores, truncates only later messages, commits, then stores the document", async () => {
     const events: string[] = []
     await changeRequest(services(events), "z-selected", document, true)

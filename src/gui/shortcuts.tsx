@@ -2,7 +2,6 @@ import { bindPlugin, createKeyed, createLatest, usePlugin, type MountedSession }
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from "solid-js"
 import { render } from "solid-js/web"
 import { Controls } from "../rpc"
-import { text } from "./i18n"
 import { RequestActions } from "./panel"
 
 export function RequestShortcuts(props: {
@@ -19,7 +18,6 @@ function SessionShortcuts(props: {
   active: boolean
 }) {
   const ctx = usePlugin()
-  const t = (key: Parameters<typeof text>[1]) => text(ctx.locale.locale(), key)
   const [revision, refresh] = createSignal(0)
   const data = createLatest(
     () => props.active && { client: props.session.server.client, revision: revision() },
@@ -82,16 +80,16 @@ function SessionShortcuts(props: {
     for (const badge of badges) {
       const captureID = captures().get(badge.dataset.rmMessage ?? "")
       let item = buttons.get(badge)
-      if (item && item.captureID !== captureID) { remove(badge); item = undefined }
+      if (item && item.captureID !== undefined && item.captureID !== captureID) { remove(badge); item = undefined }
       if (!item) {
-        const key = JSON.stringify([captureID, badge.dataset.rmMessage])
+        // Capturing/reconstructing a previously missing request must not replace
+        // its controller while the person is editing that same message.
+        const key = JSON.stringify([badge.dataset.rmMessage])
         item = controllers.get(key)
         if (!item) {
           const host = document.createElement("span")
           host.className = "request-controls rc-metric-action"
-          const dispose = render(() => captureID
-            ? <Actions session={props.session} captureID={captureID} />
-            : <button type="button" disabled title={t("captureMissing")}>{data.loading ? t("loading") : t("notCaptured")}</button>, host)
+          const dispose = render(() => <Actions session={props.session} captureID={captureID} assistantMessageID={badge.dataset.rmMessage!} />, host)
           item = { host, dispose, captureID }
           controllers.set(key, item)
         }

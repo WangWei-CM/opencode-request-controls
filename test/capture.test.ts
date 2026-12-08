@@ -6,6 +6,7 @@ import type { SessionMessageInfo } from "@opencode/client"
 import { installCapture, type CaptureOptions, type StepEvent } from "../src/capture"
 import { documentFromContext } from "../src/context"
 import { Json } from "../src/schema"
+import { reconstructCapture } from "../src/history"
 
 const sessionID = "ses_test"
 const model = { providerID: "test", id: "model" }
@@ -31,6 +32,7 @@ async function harness(options: CaptureOptions = {}) {
   const wakes: unknown[] = []
   const interrupts: unknown[] = []
   const failures: unknown[] = []
+  let rpcHandlers: Record<string, (input: any) => Promise<any>>
   const storage: Plugin.Context["storage"] = {
     get: async (key) => structuredClone(data.get(key)),
     set: async (key, value) => { data.set(key, Json.parse(value)) },
@@ -46,6 +48,7 @@ async function harness(options: CaptureOptions = {}) {
   const ctx = {
     storage,
     session: {
+      get: async () => ({ id: sessionID }),
       context: async () => structuredClone(records),
       hook: async () => ({ dispose }),
       interrupt: async (input: unknown) => { interrupts.push(input) },
@@ -57,15 +60,65 @@ async function harness(options: CaptureOptions = {}) {
         else signal.addEventListener("abort", () => resolve(), { once: true })
       })
     })() },
-    rpc: { register: async () => ({ dispose, events: { emit: async () => {} } }) },
+    rpc: { register: async (_contract: unknown, handlers: typeof rpcHandlers) => { rpcHandlers = handlers; return { dispose, events: { emit: async () => {} } } } },
   } as unknown as Plugin.Context
   const control = await installCapture(ctx, { onError: (error) => failures.push(error), ...options })
   const http = (body: string, kind: SessionHttpRequest["kind"] = "primary"): SessionHttpRequest => ({
     sessionID, agent: "build", model, kind,
     request: new Request("https://provider.invalid/request", { method: "POST", body, headers: { Authorization: "secret" } }),
   } as SessionHttpRequest)
-  return { control, records: (next: SessionMessageInfo[]) => { records = next }, http, data, wakes, interrupts, failures }
+  return { control, rpc: rpcHandlers!, records: (next: SessionMessageInfo[]) => { records = next }, http, data, wakes, interrupts, failures }
 }
+
+describe("historical request controls", () => {
+  test("rewind removes a later overlay and captures while keeping the selected reply paused", async () => {
+    const h = await harness()
+    try {
+      await h.control.store.put(reconstructCapture(sessionID, "msg_old", [user, assistant("msg_old")]))
+      await h.control.store.put(reconstructCapture(sessionID, "msg_later", [user, assistant("msg_old"), assistant("msg_later")]))
+      h.records([user, assistant("msg_old"), assistant("msg_later")])
+      await h.control.save(sessionID, "msg_later", { version: 1, system: [], messages: [], tools: {}, options: {} })
+      h.records([user, assistant("msg_old")])
+      await h.rpc.rewind({ sessionID, assistantMessageID: "msg_old" })
+      expect((await h.control.state(sessionID)).paused).toBe(true)
+      expect((await h.control.state(sessionID)).baseline).toBeUndefined()
+      expect((await h.control.store.all(sessionID)).map((value) => value.id)).toEqual(["msg_old"])
+    } finally { await h.control.dispose() }
+  })
+
+  test("rewind refuses to clear an overlay before the native cutoff is committed", async () => {
+    const h = await harness()
+    try {
+      const capture = reconstructCapture(sessionID, "msg_old", [user, assistant("msg_old")])
+      await h.control.store.put(capture)
+      await h.control.save(sessionID, capture.id, capture.document)
+      h.records([user, assistant("msg_old"), assistant("msg_later")])
+      await expect(h.rpc.rewind({ sessionID, assistantMessageID: "msg_old" })).rejects.toThrow("cutoff")
+      expect((await h.control.state(sessionID)).baseline).toBeDefined()
+    } finally { await h.control.dispose() }
+  })
+
+  test("reconstruction persists a draft without sending or pausing, then explicit save retains inherited configuration", async () => {
+    const h = await harness()
+    try {
+      const capture = await h.rpc.reconstruct({ sessionID, assistantMessageID: "msg_old", history: [user, assistant("msg_old")] })
+      expect(capture.provenance).toBe("history")
+      expect(h.interrupts).toHaveLength(0)
+      expect(h.wakes).toHaveLength(0)
+      const document = { ...capture.document, messages: [{ role: "user", content: [{ type: "text", text: "edited old text" }] }] }
+      h.records([user, assistant("msg_old")])
+      await h.rpc.save({ sessionID, captureID: capture.id, document, inherit: ["system", "tools", "options"] })
+      await h.control.update(sessionID, (state) => { state.paused = false })
+      const next = context()
+      next.tools = { original: { description: "retained", input: { type: "object" } } }
+      await h.control.onContext(next)
+      expect(next.system).toEqual([{ type: "text", text: "system" }])
+      expect(next.tools.original.description).toBe("retained")
+      expect(next.options).toEqual({ maxTokens: 100 })
+      expect(next.messages[0].content).toEqual([{ type: "text", text: "edited old text" }])
+    } finally { await h.control.dispose() }
+  })
+})
 
 describe("prospective capture lifecycle", () => {
   test("buffers exact bodies before Started, preserves retries, and excludes auxiliary calls", async () => {
