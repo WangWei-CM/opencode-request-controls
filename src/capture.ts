@@ -1,0 +1,428 @@
+import type { OpenCodeEvent, SessionMessageInfo } from "@opencode/client"
+import type { Plugin } from "@opencode/plugin"
+import type { SessionCompaction, SessionContext, SessionHttpRequest, SessionWebSocketSend } from "@opencode/plugin/promise/session"
+import { Controls } from "./rpc"
+import { Capture, type Document, type SessionState, type WireRequest } from "./schema"
+import { appendAssistant, applyBaseline, contextCursor, documentFromContext, json, validateDocument } from "./context"
+import { createStore } from "./store"
+
+export interface Snapshots {
+  capture(): Promise<string>
+  restore(tree: string): Promise<void>
+}
+
+export interface CaptureOptions {
+  snapshots?: Snapshots
+  /** Runs before recording so wire capture includes the parent's option-removal rewrite. */
+  httpRequest?(event: SessionHttpRequest, document: Document): Promise<void> | void
+  webSocketSend?(event: SessionWebSocketSend, document: Document): Promise<void> | void
+  filterContext?(event: SessionContext): Promise<void> | void
+  /** Errors here are operational diagnostics, never replacement model prompts. */
+  onError?(error: unknown): void
+}
+
+type Terminal = Extract<OpenCodeEvent, { type: "session.step.ended" | "session.step.failed" }>
+type Started = Extract<OpenCodeEvent, { type: "session.step.started" }>
+export type StepEvent = Started | Terminal
+
+interface Step {
+  discarded?: boolean
+  sessionID: string
+  assistantMessageID?: string
+  created: number
+  model: Capture["model"]
+  request: Document
+  originalMessageIDs: string[]
+  historyIDs: string[]
+  wire: WireRequest[]
+  beforeTree?: string
+  afterTree?: string
+  after?: Promise<void>
+  snapshotError?: string
+  terminal?: Terminal
+  nextDocument?: Document
+  saved?: Capture
+}
+
+const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
+
+/** Only raised if a cancelled hook's JS promise unwinds after the runtime abandoned it. */
+export class PausedError extends Error {
+  constructor() { super("Request controls paused this session"); this.name = "RequestControlsPaused" }
+}
+
+export async function installCapture(ctx: Plugin.Context, options: CaptureOptions = {}) {
+  const store = createStore(ctx.storage)
+  const sessions = new Map<string, Step[]>()
+  const current = new Map<string, Step>()
+  const discarded = new Map<string, Set<string>>()
+  const abort = new AbortController()
+  const registrations: Array<{ dispose(): Promise<void> }> = []
+  const jobs = new Set<Promise<unknown>>()
+  const gates = new Map<string, Set<() => void>>()
+  let disposed = false
+  const blocked = async (sessionID: string): Promise<never> => {
+    let wake: (() => void) | undefined
+    const refreshed = async () => {
+      // A resume can overtake the asynchronous state read that led here. Do not strand a
+      // stale waiter after resume/dispose has already released the previous generation.
+      if (disposed || !(await store.state(sessionID)).paused) wake?.()
+    }
+    await new Promise<void>((resolve) => {
+      wake = resolve
+      const waiters = gates.get(sessionID) ?? new Set<() => void>()
+      waiters.add(resolve)
+      gates.set(sessionID, waiters)
+      void refreshed().catch(resolve)
+    })
+    if (wake) gates.get(sessionID)?.delete(wake)
+    throw new PausedError()
+  }
+  const release = (sessionID: string) => {
+    for (const resolve of gates.get(sessionID) ?? []) resolve()
+    gates.delete(sessionID)
+  }
+  let filterContext = options.filterContext
+  const report = (error: unknown) => options.onError?.(error)
+  const track = <T>(job: Promise<T>): Promise<T> => {
+    jobs.add(job)
+    void job.finally(() => jobs.delete(job)).catch(() => {})
+    return job
+  }
+  const history = (sessionID: string) => ctx.session.context({ sessionID })
+  let emit: ((sessionID: string) => Promise<void>) | undefined
+  const notify = async (sessionID: string) => { await emit?.(sessionID) }
+  const update = async (sessionID: string, transform: (state: SessionState) => SessionState | void): Promise<void> => {
+    await store.update(sessionID, transform)
+  }
+
+  const snapshot = async (step: Step, side: "beforeTree" | "afterTree") => {
+    if (!options.snapshots) return
+    try { step[side] = await options.snapshots.capture() }
+    catch (error) { step.snapshotError = [step.snapshotError, errorText(error)].filter(Boolean).join("; ") }
+  }
+  const afterSnapshot = (step: Step) => step.after ??= snapshot(step, "afterTree")
+
+  const remember = async (document: Document, state: SessionState, records: SessionMessageInfo[], sessionID: string) => {
+    if (!state.baseline) return
+    const cursor = contextCursor(document, records)
+    const expected = JSON.stringify(state.baseline)
+    await update(sessionID, (current) => {
+      // A concurrent Save or newer context owns the cursor; never overwrite its edit.
+      if (current.baseline && JSON.stringify(current.baseline) === expected) current.baseline.cursor = cursor
+    })
+  }
+
+  const onCompaction = async (event: SessionCompaction) => {
+    const state = await store.state(event.sessionID)
+    const records = await history(event.sessionID)
+    applyBaseline(event, state, records)
+    await filterContext?.(event)
+    if (!state.baseline) return
+    const document = documentFromContext(event)
+    document.options = structuredClone(state.baseline.document.options)
+    // Running compaction rows are already projected before this hook, and keep their ID
+    // when completed. The core appends its own summary instructions after this hook.
+    await remember(document, state, records, event.sessionID)
+  }
+
+  const persist = async (step: Step, records?: SessionMessageInfo[]) => {
+    if (step.discarded || !step.terminal || !step.assistantMessageID) return
+    const entries = records ?? await history(step.sessionID)
+    const message = entries.find((entry) => entry.id === step.assistantMessageID)
+    if (!message || message.type !== "assistant") throw new Error("Completed assistant is not present in public session context")
+    await afterSnapshot(step)
+    if (step.discarded) return
+    const cutoff = entries.findIndex((entry) => entry.id === step.assistantMessageID)
+    const capture = Capture.parse({
+      id: step.assistantMessageID,
+      sessionID: step.sessionID,
+      assistantMessageID: step.assistantMessageID,
+      created: step.created,
+      model: step.model,
+      status: step.terminal.type === "session.step.failed" ? "failed" : "completed",
+      ...(step.terminal.type === "session.step.failed" ? { error: step.terminal.data.error.message } : {}),
+      filesAvailable: step.beforeTree !== undefined && step.afterTree !== undefined,
+      document: step.nextDocument ?? appendAssistant(step.request, message),
+      wire: step.wire,
+      originalMessageIDs: entries.slice(0, cutoff + 1).map((entry) => entry.id),
+      ...(step.beforeTree === undefined ? {} : { beforeTree: step.beforeTree }),
+      ...(step.afterTree === undefined ? {} : { afterTree: step.afterTree }),
+      ...(step.snapshotError === undefined ? {} : { snapshotError: step.snapshotError }),
+    })
+    await store.put(capture, step.request)
+    if (step.discarded) return
+    step.saved = capture
+    const state = await store.state(step.sessionID)
+    if (state.baseline?.cursor && JSON.stringify(state.baseline.cursor.document) === JSON.stringify(step.request))
+      await remember(capture.document, state, entries.slice(0, cutoff + 1), step.sessionID)
+    await notify(step.sessionID)
+  }
+
+  const onContext = async (event: SessionContext) => {
+    const state = await store.state(event.sessionID)
+    if (state.paused) return blocked(event.sessionID)
+    const records = await history(event.sessionID)
+    applyBaseline(event, state, records)
+    await filterContext?.(event)
+    const document = documentFromContext(event)
+    if (state.baseline) document.options = structuredClone(state.baseline.document.options)
+    await remember(document, state, records, event.sessionID)
+    const groups = sessions.get(event.sessionID) ?? []
+    const ids = records.map((record) => record.id)
+
+    // Event consumers run asynchronously. Read the projected history as well, so a new context
+    // cannot accidentally donate its request or wire attempts to the preceding completed step.
+    for (const step of groups) {
+      if (!step.assistantMessageID) {
+        const known = new Set(groups.flatMap((item) => item.assistantMessageID ? [item.assistantMessageID] : []))
+        const assistant = records.find((entry) => entry.type === "assistant" &&
+          !step.historyIDs.includes(entry.id) && !known.has(entry.id))
+        if (assistant) step.assistantMessageID = assistant.id
+      }
+      const assistantID = step.assistantMessageID
+      if (!assistantID) continue
+      const record = records.find((entry) => entry.id === assistantID)
+      if (record?.type !== "assistant" || record.time.completed === undefined) continue
+      await afterSnapshot(step)
+      const index = event.messages.findIndex((message) => message.id === assistantID)
+      if (index >= 0) {
+        let end = index + 1
+        while (event.messages[end]?.role === "tool") end++
+        step.nextDocument = validateDocument({ ...document, messages: document.messages.slice(0, end), options: step.request.options })
+        if (step.terminal) await persist(step, records)
+      }
+    }
+
+    const lastAssistant = records.findLast((record) => record.type === "assistant")
+    const pendingID = lastAssistant?.type === "assistant" && lastAssistant.time.completed === undefined ? lastAssistant.id : undefined
+    let step = pendingID ? groups.find((item) => item.assistantMessageID === pendingID) : undefined
+    // Initial connection failures may not publish Started until the retry decision. Identical
+    // history and an unbound preceding request identify that same logical step without timing guesses.
+    step ??= groups.findLast((item) => !item.terminal && !item.assistantMessageID &&
+      (item.historyIDs.join("\0") === ids.join("\0") || pendingID !== undefined))
+    if (step) {
+      if (pendingID) step.assistantMessageID = pendingID
+      step.request = document
+    } else {
+      step = { sessionID: event.sessionID, created: Date.now(), model: Capture.shape.model.parse(json(event.model)),
+        request: document, originalMessageIDs: ids, historyIDs: ids, wire: [] }
+      groups.push(step)
+      sessions.set(event.sessionID, groups)
+      await snapshot(step, "beforeTree")
+    }
+    current.set(event.sessionID, step)
+    // Pause/save can arrive during the public context read or snapshot operation.
+    if ((await store.state(event.sessionID)).paused) return blocked(event.sessionID)
+  }
+
+  const eventStep = (event: StepEvent): Step | undefined => {
+    if (discarded.get(event.data.sessionID)?.has(event.data.assistantMessageID)) return undefined
+    const groups = sessions.get(event.data.sessionID) ?? []
+    let step = groups.find((item) => item.assistantMessageID === event.data.assistantMessageID)
+    step ??= groups.find((item) => !item.assistantMessageID && !item.originalMessageIDs.includes(event.data.assistantMessageID))
+    if (!step) return undefined // Activation was mid-step: do not fabricate a prospective capture.
+    step.assistantMessageID = event.data.assistantMessageID
+    if (event.type === "session.step.started") {
+      step.created = event.data.started
+      step.model = { ...event.data.model }
+    }
+    return step
+  }
+  const handleEvent = async (event: StepEvent) => {
+    const step = eventStep(event)
+    if (!step || event.type === "session.step.started") return
+    step.terminal = event
+    await persist(step)
+  }
+
+  const onHttp = async (event: SessionHttpRequest) => {
+    if (event.kind !== "primary") return
+    const step = current.get(event.sessionID)
+    if (!step) return
+    if ((await store.state(event.sessionID)).paused) return blocked(event.sessionID)
+    await options.httpRequest?.(event, step.request)
+    const body = event.request.body === null ? "" : await event.request.clone().text()
+    step.wire.push({ transport: "http", at: Date.now(), body })
+  }
+  const onWebSocket = async (event: SessionWebSocketSend) => {
+    if (event.kind !== "primary") return
+    const step = current.get(event.sessionID)
+    if (!step) return
+    if ((await store.state(event.sessionID)).paused) return blocked(event.sessionID)
+    await options.webSocketSend?.(event, step.request)
+    step.wire.push({ transport: "websocket", at: Date.now(), body: event.frame })
+  }
+
+  const pause = async (sessionID: string) => {
+    await update(sessionID, (state) => { state.paused = true })
+    // Published promise hooks use interruptible Effect.promise. Do not await the gate here:
+    // interrupt its owning runtime fiber first, then release the abandoned JS closure.
+    await ctx.session.interrupt({ sessionID, resume: false })
+    release(sessionID)
+    await notify(sessionID)
+    return { sessionID, paused: true }
+  }
+  const save = async (sessionID: string, captureID: string, document: Document) => {
+    const validated = validateDocument(document)
+    const capture = await store.get(sessionID, captureID)
+    await pause(sessionID)
+    await update(sessionID, (state) => {
+      state.baseline = { captureID, document: validated, originalMessageIDs: capture.originalMessageIDs }
+      state.attempts = 0
+    })
+    const records = await history(sessionID)
+    const keep = new Set([...records.map((record) => record.id), captureID])
+    const retired = discarded.get(sessionID) ?? new Set<string>()
+    const groups = sessions.get(sessionID) ?? []
+    for (const step of groups) {
+      if (step.assistantMessageID && keep.has(step.assistantMessageID)) continue
+      step.discarded = true
+      if (step.assistantMessageID) retired.add(step.assistantMessageID)
+    }
+    sessions.set(sessionID, groups.filter((step) => !step.discarded))
+    if (current.get(sessionID)?.discarded) current.delete(sessionID)
+    for (const id of await store.prune(sessionID, [...keep], captureID)) retired.add(id)
+    discarded.set(sessionID, retired)
+    await notify(sessionID)
+    return { sessionID, paused: true }
+  }
+  const latest = async (sessionID: string) => (await store.all(sessionID))[0]
+  const retryPrevious = async (sessionID: string) => {
+    // Recovery's separate event subscriber can run before our terminal event is consumed.
+    // Prefer the in-memory request with a durably completed assistant in that case.
+    const records = await history(sessionID)
+    const groups = sessions.get(sessionID) ?? []
+    const latestStep = groups.findLast((item) => records.some((record) =>
+      record.type === "assistant" && record.time.completed !== undefined && record.id === item.assistantMessageID))
+    const latestRecord = latestStep && records.find((record) => record.id === latestStep.assistantMessageID)
+    // Retry the previous response's pre-output request, without mutating native history.
+    const previousStep = latestRecord?.type === "assistant" && latestRecord.error !== undefined
+      ? groups.slice(0, groups.indexOf(latestStep!)).findLast((item) => records.some((record) =>
+        record.id === item.assistantMessageID && record.type === "assistant" && record.time.completed !== undefined && !record.error))
+      : undefined
+    const step = previousStep ?? latestStep
+    const saved = await store.all(sessionID)
+    const failed = saved[0]?.status === "failed" ? saved[0] : undefined
+    const prior = failed && saved.find((item) => item.status === "completed" && item.created < failed.created)
+    const capture = step ? undefined : prior || saved[0]
+    let request = step?.request ?? (capture && await store.request(sessionID, capture.id))
+    const captureID = step?.assistantMessageID ?? capture?.id
+    if (!request || !captureID) throw new Error("The original request is unavailable")
+    // A newly saved/forked overlay is authoritative even when the preceding capture was
+    // recorded before that edit. Rewind within the effective latest request; never restore
+    // an older system/tools/options snapshot that would undo the user's deletions.
+    if ((await store.state(sessionID)).baseline) {
+      const effective = latestStep?.request ?? (saved[0] && await store.request(sessionID, saved[0].id))
+      if (effective) {
+        const previous = effective.messages.findLastIndex((message) => message !== null &&
+          typeof message === "object" && !Array.isArray(message) && message.role === "assistant")
+        request = previous < 0 ? effective : validateDocument({ ...effective, messages: effective.messages.slice(0, previous) })
+      }
+    }
+    const index = records.findIndex((record) => record.id === captureID)
+    // Cut off through the failed/latest response as well. Otherwise replies removed by
+    // rewind would immediately be appended back as "newer" history on the next request.
+    const cutoff = latestStep?.assistantMessageID
+      ? records.findIndex((record) => record.id === latestStep.assistantMessageID)
+      : failed ? records.findIndex((record) => record.id === failed.assistantMessageID) : index
+    const originalMessageIDs = cutoff >= 0 ? records.slice(0, cutoff + 1).map((record) => record.id)
+      : capture!.originalMessageIDs
+    const beforeTree = step?.beforeTree ?? capture?.beforeTree
+    if (beforeTree && options.snapshots) {
+      try { await options.snapshots.restore(beforeTree) }
+      catch (error) { report(error) } // Recovery explicitly promises best-effort file rewind.
+    }
+    await update(sessionID, (state) => {
+      state.baseline = { captureID, document: request, originalMessageIDs }
+    })
+  }
+  const resume = async (sessionID: string) => {
+    const id = `msg_request-controls-wake-${crypto.randomUUID()}`
+    // A new user message might already be sitting in the paused gate. Cancel that execution,
+    // then admit exactly one synthetic wake, rather than releasing two concurrent calls.
+    await ctx.session.interrupt({ sessionID, resume: false })
+    release(sessionID)
+    // Mark before enqueueing, since the context hook may run before synthetic() returns.
+    await update(sessionID, (state) => { state.paused = false; state.wakeIDs.push(id) })
+    release(sessionID)
+    try {
+      await ctx.session.synthetic({ sessionID, id, text: "", description: "Resume request controls",
+        metadata: { source: "request-controls", kind: "wake", wake: true }, resume: true })
+    } catch (error) {
+      await update(sessionID, (state) => { state.paused = true })
+      throw error
+    }
+    await notify(sessionID)
+    return { sessionID, paused: false }
+  }
+
+  registrations.push(await ctx.session.hook("context", onContext))
+  registrations.push(await ctx.session.hook("http.request", onHttp))
+  registrations.push(await ctx.session.hook("experimental.ws.send", onWebSocket))
+  const rpc = await ctx.rpc.register(Controls, {
+    list: async ({ sessionID }) => ({ captures: await store.list(sessionID), state: await store.state(sessionID) }),
+    get: async ({ sessionID, captureID }) => store.get(sessionID, captureID),
+    pause: async ({ sessionID }) => pause(sessionID),
+    save: async ({ sessionID, captureID, document }) => save(sessionID, captureID, document),
+    restoreFiles: async ({ sessionID, captureID }) => {
+      const capture = await store.get(sessionID, captureID)
+      if (!capture.afterTree || !options.snapshots) throw new Error("No file snapshot is available for this step")
+      await pause(sessionID)
+      await options.snapshots.restore(capture.afterTree)
+      return { restored: true }
+    },
+    fork: async ({ sessionID, captureID, targetSessionID }) => {
+      const capture = await store.get(sessionID, captureID)
+      // GUI performs the public native fork. We only attach its edited baseline; source is untouched.
+      if (targetSessionID === sessionID) throw new Error("Fork target must differ from the source session")
+      await pause(targetSessionID)
+      const records = await history(targetSessionID)
+      const source = await store.state(sessionID)
+      const document = source.baseline?.captureID === captureID ? source.baseline.document : capture.document
+      await update(targetSessionID, (state) => {
+        state.baseline = { captureID, document, originalMessageIDs: records.map((entry) => entry.id) }
+        state.attempts = 0
+      })
+      await notify(targetSessionID)
+      return { sessionID: targetSessionID, paused: true }
+    },
+    resume: async ({ sessionID }) => resume(sessionID),
+    settings: async () => store.settings(),
+    configure: async (input) => {
+      const settings = await store.configure(input)
+      await rpc.events.emit("settingsUpdated", {})
+      return settings
+    },
+  })
+  emit = (sessionID) => rpc.events.emit("updated", { sessionID })
+  registrations.push(rpc)
+  const consume = track((async () => {
+    try {
+      for await (const event of ctx.event.subscribe({
+        types: ["session.step.started", "session.step.ended", "session.step.failed"], signal: abort.signal,
+      })) {
+        if (abort.signal.aborted) break
+        try { await handleEvent(event) } catch (error) { report(error) }
+      }
+    } catch (error) { if (!abort.signal.aborted) report(error) }
+  })())
+
+  return {
+    store, settings: store.settings, state: store.state, update, retryPrevious, notify, latest,
+    setContextFilter(filter: CaptureOptions["filterContext"]) { filterContext = filter },
+    pause, save, resume,
+    /** Deterministic lifecycle entry points also make integration tests independent of global module mocks. */
+    onContext, onCompaction, onHttp, onWebSocket, handleEvent,
+    async dispose() {
+      disposed = true
+      abort.abort()
+      for (const sessionID of gates.keys()) release(sessionID)
+      await Promise.all(registrations.map((registration) => registration.dispose()))
+      await consume
+      await Promise.allSettled(jobs)
+    },
+  }
+}
+
+export type CaptureController = Awaited<ReturnType<typeof installCapture>>

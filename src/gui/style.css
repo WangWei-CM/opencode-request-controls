@@ -1,0 +1,73 @@
+.request-controls {
+  box-sizing: border-box;
+  --rc-border: var(--border-base, #8b8b8b66);
+  --rc-surface: var(--background-base, transparent);
+  --rc-text: var(--text-base, inherit);
+  --rc-accent: var(--text-interactive-base, #397bd1);
+  color: var(--rc-text);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  min-width: 0;
+}
+.request-controls *, .request-controls *::before, .request-controls *::after { box-sizing: border-box; }
+.request-controls h1, .request-controls h2, .request-controls h3 { margin: 0; font-weight: 600; line-height: 1.4; }
+.request-controls h1 { font-size: 20px; }
+.request-controls h2 { font-size: 16px; }
+.request-controls h3 { font-size: 13px; }
+.request-controls p { margin: 10px 0; overflow-wrap: anywhere; }
+.request-controls button, .request-controls input, .request-controls textarea, .request-controls select { font: inherit; color: inherit; }
+.request-controls button {
+  border: 1px solid var(--rc-border);
+  background: var(--rc-surface);
+  border-radius: 5px;
+  padding: 6px 10px;
+  min-height: 32px;
+  cursor: pointer;
+  text-align: start;
+}
+.request-controls button:hover:not(:disabled) { background: color-mix(in srgb, currentColor 8%, transparent); }
+.request-controls button.rc-primary { border-color: var(--rc-accent); font-weight: 600; }
+.request-controls :disabled { opacity: .5; cursor: not-allowed; }
+.request-controls :focus-visible { outline: 2px solid var(--rc-accent); outline-offset: 3px; }
+.request-controls input:not([type="checkbox"]), .request-controls textarea, .request-controls select {
+  background: var(--rc-surface);
+  border: 1px solid var(--rc-border);
+  border-radius: 5px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 9px;
+}
+.request-controls select { text-overflow: ellipsis; }
+.request-controls textarea { resize: vertical; }
+.request-controls input[type="checkbox"] { flex: none; width: 16px; height: 16px; accent-color: var(--rc-accent); margin-top: 3px; }
+.request-controls fieldset { min-width: 0; }
+.request-controls .rc-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.request-controls .rc-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.request-controls .rc-field { display: flex; flex-direction: column; gap: 5px; margin: 14px 0; min-width: 0; }
+.request-controls .rc-check { display: flex; align-items: flex-start; gap: 8px; margin: 12px 0; cursor: pointer; }
+.request-controls .rc-label-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.request-controls .rc-badge { border: 1px solid var(--rc-border); border-radius: 4px; padding: 1px 6px; font-size: 11px; }
+.request-controls .rc-muted { opacity: .72; font-size: 12px; }
+.request-controls .rc-error { border-inline-start: 3px solid #ce5656; padding: 8px 10px; overflow-wrap: anywhere; }
+.request-controls .rc-warning { border-inline-start: 3px solid #b58a36; padding: 7px 10px; }
+.request-controls .rc-empty { border: 1px dashed var(--rc-border); border-radius: 5px; padding: 16px; }
+.request-controls .rc-json { min-height: 340px; font-family: var(--font-family-mono, ui-monospace, monospace); font-size: 12px; line-height: 1.5; tab-size: 2; white-space: pre; overflow: auto; }
+.request-controls .rc-wire { min-height: 200px; }
+.request-controls .rc-evidence { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--rc-border); }
+.request-controls .rc-evidence summary { cursor: pointer; padding: 4px 0; }
+.request-controls .rc-evidence pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 var(--font-family-mono, ui-monospace, monospace); }
+.request-controls .rc-identifiers, .request-controls .rc-session { overflow-wrap: anywhere; }
+.request-controls.rc-panel { padding: 16px; height: 100%; overflow: auto; }
+.request-controls.rc-settings { padding: 24px; max-width: 860px; width: 100%; margin-inline: auto; }
+.request-controls .rc-form-body { border: 0; padding: 0; margin: 0; }
+.request-controls .rc-master { font-size: 14px; font-weight: 600; margin-block: 22px; }
+.request-controls .rc-rule { border: 1px solid var(--rc-border); border-radius: 6px; padding: 12px 16px 16px; margin: 20px 0; }
+.request-controls .rc-rule legend { padding: 0 7px; font-weight: 600; }
+.request-controls .rc-continuation { border-top: 1px solid var(--rc-border); padding-top: 12px; margin-top: 14px; }
+.request-controls .rc-prompt { margin-bottom: 14px; }
+@media (max-width: 600px) {
+  .request-controls.rc-settings, .request-controls.rc-panel { padding: 12px; }
+  .request-controls .rc-rule { padding-inline: 10px; }
+  .request-controls .rc-json { min-height: 260px; }
+}

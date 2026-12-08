@@ -1,0 +1,46 @@
+{
+  "name": "opencode-request-controls",
+  "version": "0.1.0",
+  "description": "Request context controls and error recovery for OpenCode Desktop, installed as a standalone plugin.",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./dist/server.js",
+    "./gui-experimental": "./dist/gui-experimental.cjs",
+    "./rpc": "./dist/rpc.js"
+  },
+  "files": ["dist", "docs", "README.md", "VALIDATION.md", "LICENSE", "THIRD_PARTY_NOTICES.md"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/WangWei-CM/opencode-request-controls.git"
+  },
+  "bugs": "https://github.com/WangWei-CM/opencode-request-controls/issues",
+  "homepage": "https://github.com/WangWei-CM/opencode-request-controls#readme",
+  "scripts": {
+    "build": "node scripts/build.mjs && vite build",
+    "typecheck": "bun check --no-script",
+    "typecheck:tsc": "tsc --noEmit",
+    "test": "bun test ./test",
+    "test:host": "bun scripts/host-smoke.mjs",
+    "test:gui": "node src/gui/fixture/smoke.mjs",
+    "package": "bun run build && node scripts/package.mjs",
+    "release:archive": "bun run package && node scripts/release.mjs",
+    "check": "bun run typecheck:tsc && bun run test && bun run build"
+  },
+  "dependencies": {
+    "@opencode/ai": "2.4.2",
+    "@opencode/client": "2.4.2",
+    "@opencode/plugin": "2.4.2",
+    "effect": "4.1.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.3",
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.28.2",
+    "solid-js": "^1.9.17",
+    "typescript": "npm:@typescript/typescript6@6.0.2",
+    "vite": "^7.3.7",
+    "vite-plugin-solid": "^2.11.10"
+  }
+}
