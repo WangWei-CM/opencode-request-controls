@@ -19,6 +19,8 @@ const { chromium } = createRequire(path.join(core, "packages/app/package.json"))
 const electron = process.env.OPENCODE_TEST_ELECTRON || path.join(core, "packages/desktop/node_modules/electron/dist/electron.exe")
 const root = await mkdtemp("C:/Users/Administrator/AppData/Local/Temp/opencode/request-controls-desktop-")
 const dynamicPort = process.argv.includes("--dynamic-port")
+if (process.platform === "win32" && process.env.OPENCODE_TEST_ISOLATED_DESKTOP !== "1")
+  throw new Error("Desktop tests must be launched on a separate Windows desktop. Do not run on the user's active desktop. Set OPENCODE_TEST_ISOLATED_DESKTOP=1 only in that isolated launcher.")
 const application = path.join(root, "stock-app")
 const report = { root, plugin, application, stockArchive: path.join(installed, "app.asar"), checks: [] }
 const sha256 = (buffer) => createHash("sha256").update(buffer).digest("hex")
@@ -92,13 +94,13 @@ if (dynamicPort) {
   // Stock Desktop clears XDG_STATE_HOME on Windows before ordinary startup.
   // Its default discovery then uses os.homedir()/.local/state. Prove that path
   // resolves inside our fresh root before allowing any OpenCode code to run.
-  const home = execFileSync(electron, ["-p", "require('node:os').homedir()"], { env: { ...env, ELECTRON_RUN_AS_NODE: "1" }, encoding: "utf8" }).trim()
+  const home = execFileSync(electron, ["-p", "require('node:os').homedir()"], { env: { ...env, ELECTRON_RUN_AS_NODE: "1" }, encoding: "utf8", windowsHide: true }).trim()
   assert.equal(path.resolve(home), path.resolve(env.HOME))
   report.isolation.mode = "private HOME with stock dynamic-port service startup; fixed port 3084 is unavailable"
   report.isolation.serviceFile = path.join(home, ".local/state/opencode/service.json")
   report.checks.push("Electron home and default service registration resolve only within fresh temporary root")
 }
-const child = spawn(electron, [application], { env, cwd: path.join(root, "workspace"), stdio: ["ignore", "pipe", "pipe"], windowsHide: false })
+const child = spawn(electron, [application], { env, cwd: path.join(root, "workspace"), stdio: ["ignore", "pipe", "pipe"], windowsHide: true })
 let output = ""
 let browser
 const consoleMessages = []
@@ -190,7 +192,7 @@ try {
   clearTimeout(timeout)
   await browser?.close().catch(() => {})
   if (child.exitCode === null) {
-    try { execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" }) } catch {}
+    try { execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }) } catch {}
   }
   // The service is detached. Only terminate PIDs whose executable lives in this
   // unique root; never invoke shared service commands or inspect real profiles.
@@ -198,10 +200,10 @@ try {
   for (const file of [path.join(root, "desktop/opencode/service.json"), path.join(root, "state/opencode/service.json"), path.join(root, "home/.local/state/opencode/service.json")]) {
     try {
       const registration = JSON.parse(await readFile(file, "utf8"))
-      const details = JSON.parse(execFileSync("pwsh", ["-NoProfile", "-Command", `Get-CimInstance Win32_Process -Filter 'ProcessId = ${Number(registration.pid)}' | Select-Object ProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress`], { encoding: "utf8" }))
+      const details = JSON.parse(execFileSync("pwsh", ["-NoProfile", "-Command", `Get-CimInstance Win32_Process -Filter 'ProcessId = ${Number(registration.pid)}' | Select-Object ProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress`], { encoding: "utf8", windowsHide: true }))
       assert.ok(path.resolve(details.ExecutablePath).toLowerCase().startsWith(path.resolve(root).toLowerCase() + path.sep))
       ownService = { pid: registration.pid, url: registration.url, executable: details.ExecutablePath, version: registration.version }
-      execFileSync("taskkill", ["/PID", String(registration.pid), "/T", "/F"], { stdio: "ignore" })
+      execFileSync("taskkill", ["/PID", String(registration.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true })
     } catch (error) {
       if (error.code !== "ENOENT") (report.cleanupWarnings ??= []).push(String(error))
     }

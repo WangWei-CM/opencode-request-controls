@@ -18,7 +18,7 @@ try {
   const address = server.httpServer.address()
   console.log(`GUI fixture: http://127.0.0.1:${address.port}`)
   process.exitCode = await new Promise((resolve, reject) => {
-    const child = spawn(process.env.PYTHON ?? "python", [fileURLToPath(new URL("./smoke.py", import.meta.url)), `http://127.0.0.1:${address.port}`], { stdio: "inherit" })
+    const child = spawn(process.env.PYTHON ?? "python", [fileURLToPath(new URL("./smoke.py", import.meta.url)), `http://127.0.0.1:${address.port}`], { stdio: "inherit", windowsHide: true })
     child.once("error", reject)
     child.once("exit", (code) => resolve(code ?? 1))
   })

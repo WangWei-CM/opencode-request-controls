@@ -36,7 +36,7 @@ describe("canonical conversation boundaries", () => {
         ? { data: [{ id: "z-selected", type: "assistant" }, { id: "a-next", type: "synthetic" }], cursor: {} }
         : { data: [{ id: "m-start", type: "user" }, { id: "z-selected", type: "assistant" }], cursor: { next: "page-two" } }
     })
-    expect(inputs).toEqual([{ order: "asc", limit: 100 }, { order: "asc", limit: 100, cursor: "page-two" }])
+    expect(inputs).toEqual([{ order: "asc", limit: 100 }, { limit: 100, cursor: "page-two" }])
     expect(messages.map((item) => item.id)).toEqual(["m-start", "z-selected", "a-next"])
     expect(nextMessage(messages, "z-selected")).toBe("a-next")
     expect(nextMessage([{ id: "latest", type: "assistant" }], "latest")).toBeUndefined()

@@ -14,6 +14,8 @@ The suite exercises context replacement, tool output boundaries, durable storage
 
 For v0.1.0, the Windows run on 2026-12-08 completed with **87 passed, 1 skipped, 0 failed**, followed by a successful TypeScript check and production build. The standalone release-folder server run passed all **14 end-to-end checks**.
 
+The v0.1.1 editor update passed **112 tests, 1 skipped, 0 failed**, TypeScript checking, and the production build. Its 25 cache-estimate cases cover ordered prefixes, Unicode weighting, field paths, insertions/deletions, and the special handling of provider options.
+
 ## Installed server integration
 
 `scripts/host-smoke.mjs` starts the stock executable with isolated configuration, database, cache, state, home and workspace directories. A loopback OpenAI-compatible fixture supplies deterministic responses. No actual provider account or credential is used.
@@ -22,9 +24,21 @@ The plugin directory can be selected with `OPENCODE_TEST_PLUGIN`; validation use
 
 The script checks actual plugin activation and RPC, recorded request bodies, post-output context, file restoration, native history truncation, pause and resume, persistent deletion of context fields and provider defaults, forked baseline continuity, compaction and subsequent new inputs, native retry grouping, recovery prompts as real user messages, and suppression of recovered child failures in parent requests.
 
+With `OPENCODE_TEST_METRICS` pointing to the installed request-metrics source directory, the same suite loads both plugins. On 2026-12-08 all 14 checks also passed with request-metrics enabled. Request controls does not bypass that plugin's cache guard: resumed model requests still follow its admission and cooldown rules.
+
 ## GUI interaction
 
 `bun run test:gui` loads the real GUI plugin setup against an isolated mock host. Python Playwright checks the editor, actual file-restore error display, preserved drafts, conversation-only fallback, paginated history truncation, child-session routing, language switching, settings persistence, and mobile layout. It requires an existing Python Playwright and Chromium installation.
+
+The direct-action run additionally uses request-metrics' real `Annotations` component (`OPENCODE_TEST_METRICS`): exact request matching, inline edit dialogs, direct revert/fork, missing-capture state, enabling/disabling metrics, child routing, and non-overlapping card layout. Action icons are supplied by the host GUI SDK (`pencil-line`, `reset`, and `fork`, `ghost-muted` style).
+
+Structured-editor checks cover tab switching, string escaping, retained typing focus, numeric values, invalid raw JSON retained for correction, and cache estimates increasing with the unchanged prefix. Estimates use scalar content length, not an actual provider tokenizer or measured cache result.
+
+The real stock Desktop dual-plugin run verified borderless host icons, correct per-request edit dialogs, all five tabs, and quote/newline escaping. It also exposed a pagination rejection when `cursor` and `order` were sent together. The corrected helper sends `order` only on the first page; the mock now rejects that combination, and the stock-host suite uses this same helper for real message pagination.
+
+Windows snapshot subprocesses use `windowsHide: true`. Use `scripts/windows-isolated.ps1 -ScriptPath <test-script.ps1>` to run tests on a separate Windows desktop without switching the input desktop; its children inherit that desktop. The Desktop test refuses ordinary Windows launches unless the isolated launcher marks the environment. Headless GUI checks create no visible browser window.
+
+The final 2026-12-08 run used a separate Windows desktop for the complete build, 112 tests (1 skipped), headless GUI fixture, and all 14 stock-host checks with both plugins loaded. All passed, including real cursor pagination after the fix. No further visible Desktop run was performed on the user's input desktop.
 
 Mock-host GUI checks and stock-host integration are distinct. Neither establishes compatibility with every provider, transport, operating system, or future OpenCode release. Provider-specific response formats and another plugin's later request hooks can affect behavior.
 
@@ -32,7 +46,7 @@ Mock-host GUI checks and stock-host integration are distinct. Neither establishe
 
 The final standalone folder passed this Desktop check on 2026-12-08: settings rendered with empty rules, a changed setting survived server save/reload, and the host listed the GUI extension without plugin errors. The [settings screenshot](docs/stock-settings.png) comes from this isolated stock-host run.
 
-Tested release bundle hashes:
+Tested v0.1.0 release bundle hashes (before the direct-action GUI update):
 
 | File | SHA-256 |
 | --- | --- |

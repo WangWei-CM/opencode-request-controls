@@ -1,9 +1,11 @@
 import { createKeyed, createLatest, usePlugin, type MountedSession, type PanelProps } from "@opencode/plugin/gui"
-import { For, Show, createMemo, createSignal, onCleanup } from "solid-js"
+import { For, Show, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { Portal } from "solid-js/web"
 import { Controls } from "../rpc"
 import type { Capture, Document } from "../schema"
 import { allMessages, changeRequest, ControlError, describeControlError, errorText, formatDocument, nextMessage, parseDocument } from "./helpers"
 import { text, type CopyKey } from "./i18n"
+import { DocumentEditor } from "./document-editor"
 
 export function RequestPanel(props: PanelProps) {
   // A host panel stays mounted while its routed session changes, including child sessions.
@@ -62,11 +64,10 @@ function SessionPanel(props: { session: MountedSession }) {
           <button type="button" onClick={() => ctx.layout.settings("request-controls")}>{t("settings")}</button>
         </div>
       </header>
-      <p class="rc-muted rc-session">{t("session")}: <code>{props.session.id}</code></p>
+      <p class="rc-muted rc-session">{t("session")}: {props.session.server.data.session.get(props.session.id)?.title || t("untitledSession")}</p>
       <div class="rc-actions">
-        <span class="rc-badge">{data.latest?.state.paused ? t("paused") : t("running")}</span>
-        <button type="button" disabled={busy() || !data.latest} onClick={() => void stateAction("pause")}>{t("pause")}</button>
-        <button type="button" disabled={busy() || !data.latest?.state.paused} onClick={() => void stateAction("resume")}>{t("resume")}</button>
+        <ctx.ui.Tooltip value={t("pause")}><ctx.ui.IconButton class="rc-icon-action" icon="stop" label={t("pause")} variant="ghost-muted" size="small" pressed={data.latest?.state.paused} disabled={busy() || !data.latest} onClick={() => void stateAction("pause")} /></ctx.ui.Tooltip>
+        <ctx.ui.Tooltip value={t("resume")}><ctx.ui.IconButton class="rc-icon-action" icon="chevron-double-right" label={t("resume")} variant="ghost-muted" size="small" disabled={busy() || !data.latest?.state.paused} onClick={() => void stateAction("resume")} /></ctx.ui.Tooltip>
       </div>
       <Show when={notice()}><p role="status">{notice()}</p></Show>
       <Show when={failure()}><p class="rc-error" role="alert">{failure()}</p></Show>
@@ -110,7 +111,45 @@ function CaptureLoader(props: { session: MountedSession; captureID: string } & A
   </>
 }
 
-function CaptureEditor(props: { session: MountedSession; capture: Capture } & ActionState) {
+export function RequestActions(props: { session: MountedSession; captureID: string }) {
+  const ctx = usePlugin()
+  const t = (key: CopyKey) => text(ctx.locale.locale(), key)
+  const [action, setAction] = createSignal<"edit" | "revert" | "fork">()
+  const [busy, setBusy] = createSignal(false)
+  const capture = createLatest(
+    () => action() && { client: props.session.server.client, action: action() },
+    ({ client }, signal) => client.rpc(Controls).get({ sessionID: props.session.id, captureID: props.captureID }, { signal }),
+  )
+  return <Show when={capture.latest} keyed fallback={<>
+    <DirectActions busy={capture.loading} edit={() => setAction("edit")} revert={() => setAction("revert")} fork={() => setAction("fork")} />
+    <Show when={capture.loading}><span role="status">{t("loading")}</span></Show>
+    <Show when={capture.error}><span role="alert" class="rc-error">{errorText(capture.error)}</span><button type="button" onClick={() => setAction(undefined)}>{t("close")}</button></Show>
+  </>}>{(value) => <CaptureEditor session={props.session} capture={value} busy={busy()} setBusy={setBusy} refresh={() => {}} compact initialAction={action()} />}</Show>
+}
+
+function DirectActions(props: { busy: boolean; edit(): void; revert(): void; fork(): void }) {
+  const ctx = usePlugin()
+  const t = (key: CopyKey) => text(ctx.locale.locale(), key)
+  return <div class="rc-direct-buttons">
+    <ctx.ui.Tooltip value={t("edit")}><ctx.ui.IconButton class="rc-icon-action" icon="pencil-line" label={t("edit")} variant="ghost-muted" size="small" disabled={props.busy} onClick={props.edit} /></ctx.ui.Tooltip>
+    <ctx.ui.Tooltip value={t("revertShort")}><ctx.ui.IconButton class="rc-icon-action" icon="reset" label={t("revertShort")} variant="ghost-muted" size="small" disabled={props.busy} onClick={props.revert} /></ctx.ui.Tooltip>
+    <ctx.ui.Tooltip value={t("forkShort")}><ctx.ui.IconButton class="rc-icon-action" icon="fork" label={t("forkShort")} variant="ghost-muted" size="small" disabled={props.busy} onClick={props.fork} /></ctx.ui.Tooltip>
+  </div>
+}
+
+function EditDialog(props: { close(): void; children: JSX.Element }) {
+  const ctx = usePlugin()
+  let dialog!: HTMLDialogElement
+  onMount(() => dialog.showModal())
+  onCleanup(() => dialog.close())
+  return <Portal><dialog ref={dialog} class="request-controls rc-edit-dialog" aria-label={text(ctx.locale.locale(), "edit")}
+    onCancel={(event) => { event.preventDefault(); props.close() }}>
+    <header class="rc-header"><h2>{text(ctx.locale.locale(), "edit")}</h2><button type="button" onClick={props.close}>{text(ctx.locale.locale(), "close")}</button></header>
+    {props.children}
+  </dialog></Portal>
+}
+
+function CaptureEditor(props: { session: MountedSession; capture: Capture; compact?: boolean; initialAction?: "edit" | "revert" | "fork" } & ActionState) {
   const ctx = usePlugin()
   const t = (key: CopyKey) => text(ctx.locale.locale(), key)
   const original = formatDocument(props.capture.document)
@@ -123,6 +162,7 @@ function CaptureEditor(props: { session: MountedSession; capture: Capture } & Ac
   const [notice, setNotice] = createSignal("")
   const [retry, setRetry] = createSignal<"save" | "revert">()
   const [pendingFork, setPendingFork] = createSignal<string>()
+  const [editing, setEditing] = createSignal(props.initialAction === "edit")
   let alive = true
   onCleanup(() => { alive = false })
   const input = { sessionID: props.session.id, captureID: props.capture.id }
@@ -200,15 +240,20 @@ function CaptureEditor(props: { session: MountedSession; capture: Capture } & Ac
     }
   }
 
-  return (
+  onMount(() => {
+    if (!props.compact) return
+    if (props.initialAction === "revert") void change("revert")
+    if (props.initialAction === "fork") void fork()
+  })
+
+  const editor = () => (
     <article class="rc-capture" aria-busy={busy()}>
       <div class="rc-muted rc-identifiers"><code>{props.capture.assistantMessageID}</code></div>
       <Show when={props.capture.error}><details class="rc-evidence"><summary>{t("requestError")}</summary><pre>{props.capture.error}</pre></details></Show>
-      <label class="rc-field">
+      <div class="rc-field">
         <span class="rc-label-row">{t("editor")} <Show when={draft() !== saved()}><span class="rc-badge">{t("dirty")}</span></Show></span>
-        <span class="rc-muted">{t("editorHint")}</span>
-        <textarea class="rc-json" spellcheck={false} value={draft()} readOnly={busy()} onInput={(event) => setDraft(event.currentTarget.value)} />
-      </label>
+        <DocumentEditor value={draft()} onChange={setDraft} busy={busy()} />
+      </div>
       <div class="rc-actions"><button type="button" disabled={busy() || draft() === original} onClick={() => setDraft(original)}>{t("resetDraft")}</button></div>
       <p class="rc-warning">{t("destructive")}</p>
       <label class="rc-check"><input type="checkbox" checked={restore()} disabled={busy() || !props.capture.filesAvailable} onChange={(event) => setRestore(event.currentTarget.checked)} /><span>{t("restore")}</span></label>
@@ -238,4 +283,13 @@ function CaptureEditor(props: { session: MountedSession; capture: Capture } & Ac
       </details>
     </article>
   )
+  if (!props.compact) return editor()
+  return <>
+    <DirectActions busy={busy()} edit={() => setEditing(true)} revert={() => void change("revert")} fork={() => void fork()} />
+    <Show when={busy()}><span role="status">{t("busy")}</span></Show>
+    <Show when={failure() && !editing()}><p role="alert" class="rc-error">{failure()}</p></Show>
+    <Show when={!editing() ? retry() : undefined}>{(kind) => <button type="button" disabled={busy()} onClick={() => { setRestore(false); void change(kind(), true) }}>{t("retryWithoutFiles")}</button>}</Show>
+    <Show when={notice() && !editing()}><p role="status">{notice()}</p></Show>
+    <Show when={editing()}><EditDialog close={() => setEditing(false)}>{editor()}</EditDialog></Show>
+  </>
 }

@@ -8,7 +8,7 @@ const filename = `${pkg.name}-${pkg.version}.zip`
 const destination = path.resolve("artifacts", filename)
 if (process.platform === "win32") {
   const quote = (value) => `'${value.replaceAll("'", "''")}'`
-  execFileSync("pwsh", ["-NoProfile", "-Command", `Compress-Archive -LiteralPath ${quote(path.resolve("artifacts", pkg.name))} -DestinationPath ${quote(destination)} -Force`], { stdio: "inherit" })
+  execFileSync("pwsh", ["-NoProfile", "-Command", `Compress-Archive -LiteralPath ${quote(path.resolve("artifacts", pkg.name))} -DestinationPath ${quote(destination)} -Force`], { stdio: "inherit", windowsHide: true })
 } else {
   execFileSync("zip", ["-q", "-r", filename, pkg.name], { cwd: "artifacts", stdio: "inherit" })
 }

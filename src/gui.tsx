@@ -2,6 +2,7 @@ import { Command, MenuItem, Panel, Plugin, SettingsPage, Slot, Style, type Panel
 import { en, text, zh } from "./gui/i18n"
 import { RequestPanel } from "./gui/panel"
 import { RequestSettings } from "./gui/settings"
+import { RequestShortcuts } from "./gui/shortcuts"
 import css from "./gui/style.css?raw"
 
 export default Plugin.define({
@@ -44,7 +45,10 @@ export default Plugin.define({
     })
     ctx.add(Slot, {
       at: "session.header",
-      render: (input) => <span class="request-controls"><button type="button" disabled={!input.active} aria-label={t("open")} onClick={() => ctx.layout.open(key, input.session)}>{t("title")}</button></span>,
+      render: (input) => <>
+        <span class="request-controls"><button type="button" disabled={!input.active} aria-label={t("open")} onClick={() => ctx.layout.open(key, input.session)}>{t("title")}</button></span>
+        <RequestShortcuts session={input.session} active={input.active} />
+      </>,
     })
     ctx.add(SettingsPage, {
       id: "request-controls",

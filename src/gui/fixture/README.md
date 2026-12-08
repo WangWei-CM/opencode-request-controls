@@ -22,7 +22,13 @@ and supplies a mock `usePlugin` context; all other SDK exports, including the
 Solid lifetime helpers, are real. RPC and canonical-message pages are in-memory
 fixtures. No real OpenCode app, account, server, or workspace is contacted.
 
-Coverage: native option editing, actual restoration-error display and retained
+Set `OPENCODE_TEST_METRICS` to an existing request-metrics source directory to
+exercise that plugin's real annotation component and layout logic. Otherwise a
+minimal metrics DOM fixture is used.
+
+Coverage: per-request edit dialogs, direct revert/fork without opening a panel,
+uncaptured history, metrics enable/disable, request matching and spacing,
+native option editing, actual restoration-error display and retained
 draft, conversation-only retry at the next paginated message, routed child
 session, locale changes, rule persistence/reopen, read-only evidence and mobile
 width. Screenshots are visual evidence, not pixel-diff baselines. This does not

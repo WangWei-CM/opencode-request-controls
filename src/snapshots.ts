@@ -56,7 +56,7 @@ export function createSnapshots(directory: string, options: { storageDirectory?:
     const store = path.join(canonical, digest(root))
     await mkdir(path.join(store, "blobs"), { recursive: true })
     await mkdir(path.join(store, "trees"), { recursive: true })
-    await exec("git", ["init", "--bare", "--quiet", "--template=", path.join(store, "ignore.git")], { env: gitEnvironment })
+    await exec("git", ["init", "--bare", "--quiet", "--template=", path.join(store, "ignore.git")], { env: gitEnvironment, windowsHide: true })
     return { root, store }
   }
 
@@ -66,7 +66,7 @@ export function createSnapshots(directory: string, options: { storageDirectory?:
     const { stdout, stderr } = await exec("git", [
       "--git-dir", path.join(store, "ignore.git"), "--work-tree", root,
       "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z",
-    ], { encoding: "buffer", maxBuffer: 64 * 1024 * 1024, env: { ...gitEnvironment, GIT_INDEX_FILE: path.join(store, "ignore.index") } })
+    ], { encoding: "buffer", maxBuffer: 64 * 1024 * 1024, windowsHide: true, env: { ...gitEnvironment, GIT_INDEX_FILE: path.join(store, "ignore.index") } })
     if (stderr.length) throw new Error(`Cannot evaluate snapshot ignore rules: ${decode(stderr).trim()}`)
     const ignored = new Set(decode(stdout).split("\0").filter(Boolean).map((name) => name.replace(/\/$/, "")))
     const result: File[] = []

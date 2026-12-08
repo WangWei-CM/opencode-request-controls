@@ -40,16 +40,16 @@ export interface MessagePage<T extends MessageIdentity = MessageIdentity> {
   cursor: { next?: string | null; previous?: string | null }
 }
 
-/** Ask for chronological order explicitly; never infer chronology from a message ID. */
+/** Request chronological order on the first page; subsequent cursors encode it. */
 export async function allMessages<T extends MessageIdentity>(
-  page: (input: { order: "asc"; limit: number; cursor?: string }) => Promise<MessagePage<T>>,
+  page: (input: { order?: "asc"; limit: number; cursor?: string }) => Promise<MessagePage<T>>,
 ): Promise<T[]> {
   const result: T[] = []
   const ids = new Set<string>()
   const cursors = new Set<string>()
   let cursor: string | undefined
   do {
-    const current = await page({ order: "asc", limit: 100, ...(cursor ? { cursor } : {}) })
+    const current = await page({ limit: 100, ...(cursor ? { cursor } : { order: "asc" as const }) })
     for (const item of current.data) {
       if (!ids.has(item.id)) result.push(item)
       ids.add(item.id)

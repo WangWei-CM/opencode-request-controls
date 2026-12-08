@@ -1,4 +1,19 @@
-# v0.1.0
+# v0.1.1
+
+Add direct per-request controls beside request-metrics statistics in stock OpenCode Desktop 2.4.2.
+
+- Show the host's borderless edit, revert, and fork icons beneath each captured request's statistics.
+- Open the selected request in an edit dialog; revert and fork run directly without opening a side panel.
+- Use the metrics plugin's message IDs and layout so statistics and actions stay together without a second overlay.
+- Show uncaptured history explicitly, retain file-restore error handling, and preserve the metrics cache guard.
+- Edit System, messages, tools, and provider options as structured fields in tabs; keep formatted raw JSON as the last tab.
+- Show content-based cache-prefix estimates beside fields, with provider-specific limitations stated in the editor.
+- Fix stock-server message pagination for direct revert/fork, preserve edit dialogs when statistics rows remount, and hide Windows snapshot subprocess consoles.
+- Show session titles and native pause/resume icons in the side panel.
+
+Download `opencode-request-controls-0.1.1.zip` and extract it to your configured plugin directory. No dependency installation is required. The per-request icons integrate with request-metrics; the header and side-panel controls remain available independently.
+
+## v0.1.0
 
 Standalone request controls for stock OpenCode Desktop 2.4.2.
 

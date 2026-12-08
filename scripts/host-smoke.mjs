@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url"
 import { setTimeout as delay } from "node:timers/promises"
 import { OpenCode } from "@opencode/client"
 import { Controls } from "../dist/rpc.js"
+import { allMessages } from "../src/gui/helpers.ts"
 
 const plugin = path.resolve(process.env.OPENCODE_TEST_PLUGIN || fileURLToPath(new URL("..", import.meta.url)))
 const root = await mkdtemp(path.join(process.env.OPENCODE_TEST_ROOT || process.env.TEMP || os.tmpdir(), "request-controls-stock-"))
@@ -50,7 +51,7 @@ await new Promise((resolve) => reserve.close(resolve))
 const config = {
   $schema: "https://opencode.ai/config.json",
   model: "fixture/fixture",
-  plugins: [plugin],
+  plugins: [...(process.env.OPENCODE_TEST_METRICS ? [path.join(process.env.OPENCODE_TEST_METRICS, "runtime")] : []), plugin],
   providers: {
     fixture: {
       name: "Local fixture", package: "@opencode/ai/providers/openai-compatible",
@@ -108,7 +109,7 @@ try {
   await writeFile(path.join(workspace, "example.txt"), "later change\n")
   await rpc.restoreFiles({ sessionID: session.id, captureID: capture.id }, options)
   assert.equal(await readFile(path.join(workspace, "example.txt"), "utf8"), "original\r\n")
-  const history = await client.session.context({ sessionID: session.id })
+  const history = await allMessages((page) => client.message.list({ sessionID: session.id, ...page }))
   const index = history.findIndex((message) => message.id === capture.assistantMessageID)
   assert.ok(index >= 0)
   await client.session.revert.stage({ sessionID: session.id, messageID: history[index + 1].id, files: false })
