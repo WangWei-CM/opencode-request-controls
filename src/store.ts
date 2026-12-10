@@ -7,6 +7,10 @@ const prefix = "request-controls/"
 const segment = (value: string) => encodeURIComponent(value)
 const sessionKey = (id: string) => `${prefix}sessions/${segment(id)}`
 const capturePrefix = (id: string) => `${prefix}captures/${segment(id)}/`
+const summaryKey = (id: string) => `${prefix}capture-summaries/${segment(id)}`
+const CaptureIndex = CaptureSummary.array()
+const newestFirst = (a: CaptureSummary, b: CaptureSummary) => b.created - a.created || b.id.localeCompare(a.id)
+const summary = (capture: Capture) => CaptureSummary.strip().parse(capture)
 
 /** All durable state lives in the plugin's location-scoped storage, never the core database. */
 export function createStore(storage: Plugin.Context["storage"]) {
@@ -19,13 +23,28 @@ export function createStore(storage: Plugin.Context["storage"]) {
     }).catch(() => {})
     return next
   }
-  const state = async (sessionID: string): Promise<SessionState> =>
-    SessionState.parse((await storage.get(sessionKey(sessionID))) ?? structuredClone(defaultSessionState))
+  const state = async (sessionID: string, includeBaseline = true): Promise<SessionState> => {
+    const value = (await storage.get(sessionKey(sessionID))) ?? structuredClone(defaultSessionState)
+    // Summary readers must not walk/clone either baseline document. Copy only
+    // the other fields before validation, leaving the stored state untouched.
+    if (!includeBaseline && value !== null && typeof value === "object" && !Array.isArray(value))
+      return SessionState.parse(Object.fromEntries(Object.keys(value).filter((key) => key !== "baseline").map((key) => [key, (value as Record<string, unknown>)[key]])))
+    return SessionState.parse(value)
+  }
 
-  const get = async (sessionID: string, captureID: string): Promise<Capture> => {
+  const find = async (sessionID: string, captureID: string, includeWire = true): Promise<Capture | undefined> => {
     const value = await storage.get(`${capturePrefix(sessionID)}${segment(captureID)}`)
-    if (value === undefined) throw new Error("Request capture not found in this session")
+    if (value === undefined) return undefined
+    // Storage already returns JSON. Skip walking/cloning wire evidence when only the
+    // editor document is requested, while still validating every returned field.
+    if (!includeWire && value !== null && typeof value === "object" && !Array.isArray(value) &&
+      "wire" in value && Array.isArray(value.wire)) return Capture.parse({ ...value, wire: [] })
     return Capture.parse(value)
+  }
+  const get = async (sessionID: string, captureID: string, includeWire = true): Promise<Capture> => {
+    const value = await find(sessionID, captureID, includeWire)
+    if (value === undefined) throw new Error("Request capture not found in this session")
+    return value
   }
   const all = async (sessionID: string): Promise<Capture[]> => {
     const result: Capture[] = []
@@ -35,7 +54,16 @@ export function createStore(storage: Plugin.Context["storage"]) {
       result.push(...page.entries.map((entry) => Capture.parse(entry.value)))
       after = page.next
     } while (after !== undefined)
-    return result.sort((a, b) => b.created - a.created || b.id.localeCompare(a.id))
+    return result.sort(newestFirst)
+  }
+  // Called under the capture lock so legacy migration cannot race a put or prune.
+  // The index contains only summaries; full captures remain the source of truth.
+  const summaries = async (sessionID: string): Promise<CaptureSummary[]> => {
+    const value = await storage.get(summaryKey(sessionID))
+    if (value !== undefined) return CaptureIndex.parse(value).sort(newestFirst)
+    const index = (await all(sessionID)).map(summary)
+    await storage.set(summaryKey(sessionID), index)
+    return index
   }
   return {
     state,
@@ -53,16 +81,20 @@ export function createStore(storage: Plugin.Context["storage"]) {
       await storage.set(`${prefix}settings`, settings)
       return settings
     },
+    find,
     get,
     all,
-    list: async (sessionID: string) => (await all(sessionID)).map((item) => CaptureSummary.strip().parse(item)),
+    list: (sessionID: string) => serial(capturePrefix(sessionID), () => summaries(sessionID)),
     put: async (capture: Capture, request?: Document) => {
       const value = Capture.parse(capture)
       return serial(capturePrefix(value.sessionID), async () => {
+        const index = await storage.get(summaryKey(value.sessionID))
+        const next = index === undefined ? undefined : CaptureIndex.parse(index).filter((item) => item.id !== value.id)
         // Keep the pre-output request separately for recovery, without extending the shared Capture contract.
         if (request !== undefined)
           await storage.set(`${prefix}requests/${segment(value.sessionID)}/${segment(value.id)}`, Document.parse(request))
         await storage.set(`${capturePrefix(value.sessionID)}${segment(value.id)}`, value)
+        if (next !== undefined) await storage.set(summaryKey(value.sessionID), [...next, summary(value)].sort(newestFirst))
       })
     },
     /** Manual native truncation owns this operation; recovery deliberately retains its history. */
@@ -70,7 +102,8 @@ export function createStore(storage: Plugin.Context["storage"]) {
       serial(capturePrefix(sessionID), async () => {
         const keep = new Set([...messageIDs, selectedID])
         const removed: string[] = []
-        for (const capture of await all(sessionID)) {
+        const index = await summaries(sessionID)
+        for (const capture of index) {
           if (keep.has(capture.id)) continue
           await storage.remove(`${capturePrefix(sessionID)}${segment(capture.id)}`)
           await storage.remove(`${prefix}requests/${segment(sessionID)}/${segment(capture.id)}`)
@@ -88,6 +121,7 @@ export function createStore(storage: Plugin.Context["storage"]) {
           }
           after = page.next
         } while (after !== undefined)
+        await storage.set(summaryKey(sessionID), index.filter((capture) => keep.has(capture.id)))
         return removed
       }),
     request: async (sessionID: string, captureID: string): Promise<Document | undefined> => {

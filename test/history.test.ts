@@ -67,6 +67,24 @@ describe("history capture reconstruction", () => {
     expect(records).toEqual(before)
   })
 
+  test("does not decode or inspect records after the selected assistant", () => {
+    const prefix = [user(), assistant()]
+    const future = { id: "msg_future", type: "assistant", content: null }
+    const unread = { get id(): string { throw new Error("Future record must not be inspected") } }
+    expect(reconstructCapture(sessionID, "msg_selected", [...prefix, future, unread]))
+      .toEqual(reconstructCapture(sessionID, "msg_selected", prefix))
+  })
+
+  test("still validates every record through the selected assistant", () => {
+    const histories: unknown[][] = [
+      [null, assistant()],
+      [{ ...user(), text: 123 }, assistant()],
+      [user(), { ...assistant(), content: null }],
+    ]
+    for (const records of histories)
+      expect(() => reconstructCapture(sessionID, "msg_selected", records)).toThrow()
+  })
+
   test("marks reconstructed data as history without claiming wire bodies or file snapshots", () => {
     const selected: Assistant = {
       ...assistant(), snapshot: { start: "tree_original_start", end: "tree_original_end", files: ["selected.txt"] },

@@ -43,6 +43,7 @@ export interface MessagePage<T extends MessageIdentity = MessageIdentity> {
 /** Request chronological order on the first page; subsequent cursors encode it. */
 export async function allMessages<T extends MessageIdentity>(
   page: (input: { order?: "asc"; limit: number; cursor?: string }) => Promise<MessagePage<T>>,
+  through?: string,
 ): Promise<T[]> {
   const result: T[] = []
   const ids = new Set<string>()
@@ -53,6 +54,7 @@ export async function allMessages<T extends MessageIdentity>(
     for (const item of current.data) {
       if (!ids.has(item.id)) result.push(item)
       ids.add(item.id)
+      if (item.id === through) return result
     }
     cursor = current.cursor.next ?? undefined
     if (cursor && cursors.has(cursor)) throw new ControlError("pagination")
@@ -68,6 +70,7 @@ export function nextMessage(messages: readonly MessageIdentity[], assistantID: s
 }
 
 export interface ChangeServices {
+  validate(document: Document): Promise<unknown>
   pause(): Promise<unknown>
   messages(): Promise<readonly MessageIdentity[]>
   restore(): Promise<{ restored: boolean }>
@@ -97,6 +100,7 @@ export async function changeRequest(
   document: Document,
   restoreFiles: boolean,
 ): Promise<void> {
+  await services.validate(document)
   await services.pause()
   const nextID = nextMessage(await services.messages(), assistantID)
   if (restoreFiles) {
@@ -140,12 +144,39 @@ export function draftRule(rule?: Rule): RuleDraft {
 }
 
 export class SettingsError extends Error {
-  constructor(readonly code: "keywordRequired" | "attemptsInvalid") { super(code) }
+  constructor(readonly code: "keywordRequired" | "attemptsInvalid" | "retryDelayInvalid") { super(code) }
 }
 
-export function settingsFromDraft(enabled: boolean, rules: readonly RuleDraft[]): Settings {
+export interface NativeRetryDraft {
+  mode: NonNullable<Settings["nativeRetry"]>["mode"]
+  delayMs: string
+  maxAttempts: string
+}
+
+export const draftNativeRetry = (value?: Settings["nativeRetry"]): NativeRetryDraft => ({
+  mode: value?.mode ?? "default",
+  delayMs: (value?.delayMs ?? 1000).toString(),
+  maxAttempts: value?.maxAttempts?.toString() ?? "",
+})
+
+export function nativeRetryFromDraft(value?: NativeRetryDraft): Settings["nativeRetry"] {
+  if (!value || value.mode === "default") return undefined
+  if (value.mode === "disabled") return { mode: value.mode }
+  const limit = value.maxAttempts.trim()
+  if (limit && (!/^[0-9]+$/.test(limit) || !Number.isSafeInteger(Number(limit)) || Number(limit) <= 0))
+    throw new SettingsError("attemptsInvalid")
+  const delayed = value.mode === "fixed" || value.mode === "exponential"
+  const delay = value.delayMs.trim()
+  if (delayed && (!/^[0-9]+$/.test(delay) || !Number.isSafeInteger(Number(delay)) || Number(delay) > 2147483647))
+    throw new SettingsError("retryDelayInvalid")
+  return { mode: value.mode, ...(delayed ? { delayMs: Number(delay) } : {}), ...(limit ? { maxAttempts: Number(limit) } : {}) }
+}
+
+export function settingsFromDraft(enabled: boolean, rules: readonly RuleDraft[], retry?: NativeRetryDraft): Settings {
+  const nativeRetry = nativeRetryFromDraft(retry)
   return Settings.parse({
     enabled,
+    ...(nativeRetry ? { nativeRetry } : {}),
     rules: rules.map((rule) => {
       if (!rule.keyword.trim()) throw new SettingsError("keywordRequired")
       const limit = rule.maxAttempts.trim()

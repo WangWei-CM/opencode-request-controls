@@ -16,6 +16,7 @@ const root = await mkdtemp(path.join(process.env.OPENCODE_TEST_ROOT || process.e
 const workspace = path.join(root, "workspace")
 await Promise.all([workspace, "config", "data", "state", "cache", "home"].map((item) => mkdir(path.isAbsolute(item) ? item : path.join(root, item), { recursive: true })))
 const requests = []
+const retryCases = new Map()
 let nativeAttempts = 0
 const fixture = http.createServer(async (request, response) => {
   const chunks = []
@@ -23,6 +24,16 @@ const fixture = http.createServer(async (request, response) => {
   const body = JSON.parse(Buffer.concat(chunks).toString())
   requests.push(body)
   const serialized = JSON.stringify(body)
+  const retryCase = [...retryCases.values()].find((item) => body.messages?.some((message) => message.role === "user" && message.content === item.input))
+  if (retryCase) {
+    retryCase.times.push(Date.now())
+    retryCase.bodies.push(body)
+    if (retryCase.times.length <= retryCase.failures) {
+      response.writeHead(retryCase.status ?? 503, { "content-type": "application/json", "retry-after": retryCase.retryAfter ?? "0" })
+      response.end(JSON.stringify({ error: { message: "retry policy fixture failure", type: "server_error" } }))
+      return
+    }
+  }
   if (body.messages?.some((message) => message.role === "user" && message.content === "trigger-native-retry") && ++nativeAttempts <= 2) {
     response.writeHead(503, { "content-type": "application/json", "retry-after": "0" })
     response.end(JSON.stringify({ error: { message: "temporary native retry", type: "server_error" } }))
@@ -56,7 +67,7 @@ const config = {
     fixture: {
       name: "Local fixture", package: "@opencode/ai/providers/openai-compatible",
       settings: { baseURL: `http://127.0.0.1:${fixturePort}/v1`, apiKey: "local-fixture" },
-      models: { fixture: { name: "Fixture", body: { temperature: 0.73 }, limit: { context: 100000, output: 1024 }, capabilities: { tools: true, input: ["text"], output: ["text"] } } },
+      models: { fixture: { name: "Fixture", body: { temperature: 0.73 }, limit: { context: 100000, output: 1024 }, capabilities: { tools: true, input: ["text", "image"], output: ["text"] } } },
     },
   },
 }
@@ -95,6 +106,97 @@ try {
     return value.data.some((entry) => entry.id === "request-controls" && entry.state.status === "active")
   }, "plugin activation")
   assert.deepEqual(await rpc.settings({}, options), { enabled: true, rules: [] })
+  const userTexts = (messages) => messages.filter((message) => message.role === "user").map((message) =>
+    typeof message.content === "string" ? message.content : message.content.filter((part) => part.type === "text").map((part) => part.text).join(""))
+  const imageURL = `data:image/png;base64,${(await readFile(new URL("../docs/stock-settings.png", import.meta.url))).toString("base64")}`
+  const mediaSession = await client.session.create({ title: "Media context boundary", location, model: { providerID: "fixture", id: "fixture" } })
+  await client.session.prompt({ sessionID: mediaSession.id, text: "original-media-prompt",
+    files: [{ uri: imageURL, name: "fixture.png" }], metadata: { source: "desktop-fixture" } })
+  const mediaFirst = await until(() => rpc.list({ sessionID: mediaSession.id }, options), (value) => value.captures.some((capture) => capture.status === "completed"), "first media capture")
+  const mediaCapture = await rpc.get({ sessionID: mediaSession.id, captureID: mediaFirst.captures[0].id }, options)
+  assert.ok(mediaCapture.document.messages.some((message) => message.content.some((part) => part.type === "media")))
+  const mediaDocument = { ...mediaCapture.document, messages: mediaCapture.document.messages.map((message) => ({
+    ...message, content: message.content.map((part) => part.type === "text" && part.text === "original-media-prompt"
+      ? { ...part, text: "edited-media-prompt" } : part),
+  })) }
+  const assertMedia = (body, text) => {
+    assert.ok(body && userTexts(body.messages).includes(text), "media edit must reach the provider")
+    assert.ok(body.messages.some((message) => Array.isArray(message.content) && message.content.some((part) =>
+      part.type === "image_url" && part.image_url.url === imageURL)), "image bytes must reach the provider unchanged")
+    assert.equal(JSON.stringify(body).includes("desktop-fixture"), false, "stored provenance must not leak to the provider")
+  }
+  await rpc.save({ sessionID: mediaSession.id, captureID: mediaCapture.id, document: mediaDocument }, options)
+  const mediaStart = requests.length
+  await client.session.prompt({ sessionID: mediaSession.id, text: "continue-media-edit", metadata: { source: "desktop-fixture" } })
+  await until(() => rpc.list({ sessionID: mediaSession.id }, options), (value) => value.captures.some((capture) => capture.id !== mediaCapture.id && capture.status === "completed"), "media save and continue")
+  assertMedia(requests[mediaStart], "edited-media-prompt")
+  const mediaTranscript = await allMessages((page) => client.message.list({ sessionID: mediaSession.id, ...page }))
+  const mediaBoundary = mediaTranscript.find((message) => message.type === "user" && message.text === "continue-media-edit").id
+  const mediaFork = await client.session.fork({ sessionID: mediaSession.id, before: mediaBoundary })
+  await rpc.fork({ sessionID: mediaSession.id, captureID: mediaCapture.id, targetSessionID: mediaFork.id }, options)
+  const mediaForkStart = requests.length
+  await rpc.resume({ sessionID: mediaFork.id }, options)
+  await until(() => rpc.list({ sessionID: mediaFork.id }, options), (value) => value.captures.some((capture) => capture.status === "completed"), "media fork and resume")
+  assertMedia(requests[mediaForkStart], "edited-media-prompt")
+  await client.session.compact({ sessionID: mediaFork.id })
+  await until(() => client.session.context({ sessionID: mediaFork.id }), (value) => value.some((message) =>
+    message.type === "compaction" && message.status === "completed"), "edited image compaction")
+  const mediaCompactedStart = requests.length
+  await client.session.prompt({ sessionID: mediaFork.id, text: "fresh-after-image-compaction", metadata: { source: "desktop-fixture" } })
+  await until(() => requests.slice(mediaCompactedStart), (value) => value.some((body) => userTexts(body.messages).includes("fresh-after-image-compaction")), "new input after edited image compaction")
+  assert.ok(JSON.stringify(requests.at(-1)).includes("The latest output was completed."), "image compaction must adopt the summary")
+  assert.equal(JSON.stringify(requests.at(-1)).includes(imageURL), false, "image bytes from before compaction must not return")
+  const mediaHistory = await client.session.fork({ sessionID: mediaSession.id, before: mediaBoundary })
+  const mediaForkTranscript = await allMessages((page) => client.message.list({ sessionID: mediaHistory.id, ...page }))
+  const mediaReply = mediaForkTranscript.find((message) => message.type === "assistant")
+  const rebuiltMedia = await rpc.reconstruct({ sessionID: mediaHistory.id, assistantMessageID: mediaReply.id, history: mediaForkTranscript }, options)
+  assert.equal(rebuiltMedia.provenance, "history")
+  await rpc.save({ sessionID: mediaHistory.id, captureID: rebuiltMedia.id, document: rebuiltMedia.document,
+    inherit: ["system", "tools", "options"] }, options)
+  const mediaHistoryStart = requests.length
+  await client.session.prompt({ sessionID: mediaHistory.id, text: "continue-reconstructed-media" })
+  await until(() => rpc.list({ sessionID: mediaHistory.id }, options), (value) => value.captures.some((capture) => capture.id !== rebuiltMedia.id && capture.status === "completed"), "reconstructed media save and continue")
+  assertMedia(requests[mediaHistoryStart], "original-media-prompt")
+  const mediaChecks = ["image bytes preserved after context edit and new prompt", "image context survives fork and resume", "image compaction uses the summary and excludes prior attachments", "historical image context survives reconstruction and continue"]
+  const greeting = await client.session.create({ title: "Greeting edit then new prompt", location, model: { providerID: "fixture", id: "fixture" } })
+  await client.session.prompt({ sessionID: greeting.id, text: "你好" })
+  const greetingFirst = await until(() => rpc.list({ sessionID: greeting.id }, options), (value) => value.captures.some((capture) => capture.status === "completed"), "greeting completion")
+  assert.equal(greetingFirst.captures.length, 1)
+  const greetingCapture = await rpc.get({ sessionID: greeting.id, captureID: greetingFirst.captures[0].id, includeWire: true }, options)
+  assert.deepEqual(userTexts(greetingCapture.document.messages), ["你好"])
+  const greetingDocument = {
+    ...greetingCapture.document,
+    messages: greetingCapture.document.messages.map((message) => message.role !== "user" ? message : {
+      ...message,
+      content: message.content.map((part) => part.type === "text" && part.text === "你好" ? { ...part, text: "你好呀" } : part),
+    }),
+  }
+  assert.deepEqual(userTexts(greetingDocument.messages), ["你好呀"])
+  const beforeGreetingSave = requests.length
+  await rpc.save({ sessionID: greeting.id, captureID: greetingCapture.id, document: greetingDocument }, options)
+  assert.equal((await rpc.list({ sessionID: greeting.id }, options)).state.paused, true)
+  await delay(500)
+  assert.equal(requests.length, beforeGreetingSave, "saving the greeting must not dispatch a request")
+  const greetingSaved = await rpc.list({ sessionID: greeting.id }, options)
+  assert.equal(greetingSaved.state.paused, true)
+  assert.deepEqual(greetingSaved.captures, greetingFirst.captures)
+  const greetingQuestion = "我上一条消息是什么"
+  // Submit through the stock prompt API while Save has left the session paused; do not resume first.
+  await client.session.prompt({ sessionID: greeting.id, text: greetingQuestion })
+  const greetingNext = await until(() => rpc.list({ sessionID: greeting.id }, options), (value) => !value.state.paused && value.captures.some((capture) => capture.id !== greetingCapture.id && capture.status === "completed"), "new prompt after greeting edit")
+  assert.equal(greetingNext.captures.length, 2)
+  assert.deepEqual(greetingNext.state.wakeIDs, [])
+  const greetingNextCapture = await rpc.get({ sessionID: greeting.id, captureID: greetingNext.captures.find((capture) => capture.id !== greetingCapture.id).id, includeWire: true }, options)
+  assert.equal(greetingNextCapture.status, "completed")
+  assert.equal(greetingNextCapture.wire.length, 1)
+  const greetingBody = JSON.parse(greetingNextCapture.wire[0].body)
+  assert.deepEqual(userTexts(greetingBody.messages), ["你好呀", greetingQuestion], "wire must contain the edited greeting and new question exactly once, without the original greeting")
+  assert.deepEqual(userTexts(greetingNextCapture.document.messages), ["你好呀", greetingQuestion])
+  assert.deepEqual(requests.slice(beforeGreetingSave), [greetingBody], "one new user prompt must dispatch exactly one provider request")
+  const greetingHistory = await allMessages((page) => client.message.list({ sessionID: greeting.id, ...page }))
+  assert.deepEqual(greetingHistory.filter((message) => message.type === "user").map((message) => message.text), ["你好", greetingQuestion])
+  assert.equal(greetingHistory.some((message) => message.id.startsWith("msg_request-controls-wake-") ||
+    (message.metadata?.source === "request-controls" && (message.metadata.kind === "wake" || message.metadata.wake === true))), false, "normal prompt admission must not persist a synthetic wake")
   const session = await client.session.create({ title: "Plugin smoke", location, model: { providerID: "fixture", id: "fixture" } })
   await client.session.prompt({ sessionID: session.id, text: "First fixture input" })
   const first = await until(() => rpc.list({ sessionID: session.id }, options), (value) => value.captures.length >= 1, "first capture")
@@ -105,6 +207,14 @@ try {
   assert.ok(JSON.stringify(capture.document.messages).includes("fixture reply"))
   await client.session.prompt({ sessionID: session.id, text: "Discard this later input" })
   await until(() => rpc.list({ sessionID: session.id }, options), (value) => value.captures.length >= 2, "second capture")
+  const beforeValidation = await rpc.list({ sessionID: session.id }, options)
+  const historyBeforeValidation = await allMessages((page) => client.message.list({ sessionID: session.id, ...page }))
+  const invalid = { ...capture.document, messages: [{ role: "assistant", content: [{ type: "tool-call", id: "invalid", input: {} }] }] }
+  await assert.rejects(rpc.validate({ sessionID: session.id, captureID: capture.id, document: invalid }, options))
+  assert.deepEqual(await rpc.validate({ sessionID: session.id, captureID: capture.id, document: capture.document }, options), { valid: true })
+  assert.deepEqual(await rpc.list({ sessionID: session.id }, options), beforeValidation)
+  assert.deepEqual(await allMessages((page) => client.message.list({ sessionID: session.id, ...page })), historyBeforeValidation)
+  assert.equal(await readFile(path.join(workspace, "example.txt"), "utf8"), "original\r\n")
   await rpc.pause({ sessionID: session.id }, options)
   await writeFile(path.join(workspace, "example.txt"), "later change\n")
   await rpc.restoreFiles({ sessionID: session.id, captureID: capture.id }, options)
@@ -137,9 +247,13 @@ try {
   assert.equal(forked.location.directory, workspace)
   assert.deepEqual((await rpc.list({ sessionID: forked.id }, options)).state.baseline.document, document)
   const beforeFork = requests.length
-  await rpc.resume({ sessionID: forked.id }, options)
+  await client.session.prompt({ sessionID: forked.id, text: "follow-up-after-fork" })
   await until(() => requests.length, (value) => value > beforeFork, "fork request")
   const forkRequest = requests.at(-1)
+  const forkInputs = userTexts(forkRequest.messages)
+  assert.equal(forkInputs.length, 2)
+  assert.match(forkInputs[0], /^<fork-notice>\n[\s\S]*\n<\/fork-notice>$/)
+  assert.deepEqual(forkInputs.slice(1), ["follow-up-after-fork"])
   assert.ok(!JSON.stringify(forkRequest).includes("Discard this later input"))
   assert.ok(!forkRequest.messages.some((message) => message.role === "system"))
   assert.equal(forkRequest.temperature, undefined)
@@ -155,6 +269,7 @@ try {
   await client.session.prompt({ sessionID: forked.id, text: "fresh-after-compaction" })
   await until(() => requests.at(-1), (value) => JSON.stringify(value).includes("fresh-after-compaction"), "input after compaction")
   assert.ok(!JSON.stringify(requests.at(-1)).includes("First fixture input"))
+  assert.ok(JSON.stringify(requests.at(-1)).includes("The latest output was completed."), "post-compaction requests must use the host summary")
   const native = await client.session.create({ title: "Native retry", location, model: { providerID: "fixture", id: "fixture" } })
   await client.session.prompt({ sessionID: native.id, text: "trigger-native-retry" })
   const nativeList = await until(() => rpc.list({ sessionID: native.id }, options), (value) => value.captures.some((capture) => capture.status === "completed"), "native retry completion")
@@ -162,6 +277,66 @@ try {
   const nativeCapture = await rpc.get({ sessionID: native.id, captureID: nativeList.captures[0].id }, options)
   assert.equal(nativeCapture.wire.length, 3)
   assert.equal((await client.session.context({ sessionID: native.id })).filter((message) => message.type === "user").length, 1)
+  async function retryScenario(name, policy, failures, extra = {}) {
+    await rpc.configure({ enabled: true, rules: [], nativeRetry: policy }, options)
+    const scenario = { input: `retry-policy:${name}`, failures, times: [], bodies: [], ...extra }
+    retryCases.set(name, scenario)
+    const session = await client.session.create({ title: `Retry policy ${name}`, location, model: { providerID: "fixture", id: "fixture" } })
+    scenario.sessionID = session.id
+    await client.session.prompt({ sessionID: session.id, text: scenario.input })
+    return scenario
+  }
+  const completedRetry = (scenario) => until(() => rpc.list({ sessionID: scenario.sessionID }, options),
+    (value) => value.captures.some((capture) => capture.status === "completed"), `retry policy ${scenario.input} completion`)
+  async function failedRetry(scenario, count) {
+    await until(() => client.session.active(), (value) => scenario.times.length === count && !value[scenario.sessionID], `retry policy ${scenario.input} stopped after ${count}`)
+    await delay(350)
+    assert.equal(scenario.times.length, count)
+  }
+  const immediate = await retryScenario("immediate", { mode: "immediate" }, 2, { retryAfter: "60" })
+  await completedRetry(immediate)
+  assert.equal(immediate.times.length, 3)
+  assert.ok(immediate.times.at(-1) - immediate.times[0] < 5000, "immediate retry must override a 60-second Retry-After")
+  const fixed = await retryScenario("fixed", { mode: "fixed", delayMs: 180, maxAttempts: 3 }, 2)
+  await completedRetry(fixed)
+  assert.equal(fixed.times.length, 3)
+  assert.ok(fixed.times[1] - fixed.times[0] >= 150)
+  assert.ok(fixed.times[2] - fixed.times[1] >= 150)
+  const exponential = await retryScenario("exponential", { mode: "exponential", delayMs: 120, maxAttempts: 4 }, 3)
+  await completedRetry(exponential)
+  assert.equal(exponential.times.length, 4)
+  for (const [index, minimum] of [90, 210, 440].entries()) assert.ok(exponential.times[index + 1] - exponential.times[index] >= minimum)
+  const disabled = await retryScenario("disabled", { mode: "disabled" }, 100)
+  await failedRetry(disabled, 1)
+  const limited = await retryScenario("finite", { mode: "immediate", maxAttempts: 3 }, 100)
+  await failedRetry(limited, 3)
+  const bridge = await retryScenario("beyond-host-cap", { mode: "immediate" }, 11)
+  const bridgeList = await until(() => rpc.list({ sessionID: bridge.sessionID }, options),
+    (value) => value.captures.some((capture) => capture.status === "failed") && value.captures.some((capture) => capture.status === "completed"),
+    `retry policy ${bridge.input} continuation completion`)
+  assert.equal(bridge.times.length, 12)
+  assert.ok(bridgeList.captures.length >= 2, "unlimited retry must continue through multiple executions beyond the host's 11-attempt per-execution cap")
+  for (const body of bridge.bodies) assert.deepEqual(userTexts(body.messages), [bridge.input], "retry must replay the same input without synthetic text or failed output")
+  const bridgeHistory = await allMessages((page) => client.message.list({ sessionID: bridge.sessionID, ...page }))
+  assert.deepEqual(bridgeHistory.filter((message) => message.type === "user" && message.metadata?.source !== "request-controls").map((message) => message.text), [bridge.input])
+  assert.equal(bridgeHistory.filter((message) => message.metadata?.source === "request-controls" && message.metadata?.nativeRetry === true).length, 1)
+  const bridgeLimit = await retryScenario("finite-beyond-host-cap", { mode: "immediate", maxAttempts: 15 }, 100)
+  await failedRetry(bridgeLimit, 15)
+  const terminal = await retryScenario("terminal-400", { mode: "immediate" }, 100, { status: 400 })
+  await failedRetry(terminal, 1)
+  const stopped = await retryScenario("manual-stop", { mode: "immediate" }, Infinity)
+  await until(() => stopped.times.length, (value) => value >= 6, "retry loop before Stop")
+  await client.session.interrupt({ sessionID: stopped.sessionID, resume: false })
+  const stoppedCount = stopped.times.length
+  await delay(500)
+  assert.equal(stopped.times.length, stoppedCount, "Stop must cancel unlimited retry")
+  const paused = await retryScenario("manual-pause", { mode: "immediate" }, Infinity)
+  await until(() => paused.times.length, (value) => value >= 6, "retry loop before Pause")
+  await rpc.pause({ sessionID: paused.sessionID }, options)
+  const pausedCount = paused.times.length
+  await delay(500)
+  assert.equal(paused.times.length, pausedCount, "Pause must cancel unlimited retry")
+  assert.equal((await rpc.list({ sessionID: paused.sessionID }, options)).state.paused, true)
   const configured = { enabled: true, rules: [{ id: "fixture", enabled: true, keyword: "fixture-retry-error", replacement: "display-only", autoContinue: { enabled: true, prompts: ["fixture-recovery-prompt"], maxAttempts: 2, retryPrevious: false } }] }
   await rpc.configure(configured, options)
   assert.deepEqual(await rpc.settings({}, options), configured)
@@ -199,15 +374,17 @@ try {
   assert.equal(await readFile(path.join(workspace, "example.txt"), "utf8"), filesBeforeRewind)
   const legacyDocument = { ...rebuilt.document, messages: [{ role: "user", content: [{ type: "text", text: "historical-edit-sentinel" }] }] }
   await rpc.save({ sessionID: legacy.id, captureID: rebuilt.id, document: legacyDocument, inherit: ["system", "tools", "options"] }, options)
-  await rpc.resume({ sessionID: legacy.id }, options)
-  await until(() => rpc.list({ sessionID: legacy.id }, options), (value) => value.captures.some((capture) => capture.id !== rebuilt.id), "historical edit resume")
+  await client.session.prompt({ sessionID: legacy.id, text: "follow-up-after-history-rewind" })
+  await until(() => rpc.list({ sessionID: legacy.id }, options), (value) => !value.state.paused && value.captures.some((capture) => capture.id !== rebuilt.id && capture.status === "completed"), "new prompt after historical rewind and edit")
   const legacyBody = requests.find((body) => JSON.stringify(body).includes("historical-edit-sentinel"))
   assert.ok(legacyBody)
+  assert.deepEqual(userTexts(legacyBody.messages), ["historical-edit-sentinel", "follow-up-after-history-rewind"])
   assert.equal(legacyBody.temperature, 0.73)
   assert.ok(legacyBody.tools.length > 0)
   assert.equal(legacyBody.messages.some((message) => message.role === "system"), true)
   assert.equal(JSON.stringify(legacyBody).includes("First fixture input"), false)
-  const result = { hostVersion: info.version, plugin, sessionID: session.id, captures: (await rpc.list({ sessionID: session.id }, options)).captures.length, requests: requests.length, checks: ["stock plugin activation", "wire capture", "post-output context", "file restore", "canonical truncation", "save pauses", "resume", "deleted system/messages/tools/default options stay deleted", "fork request preserves edited baseline and shares workspace", "compaction preserves edits and accepts new input", "native retries grouped into one step", "settings persistence", "original-error retry before replacement", "child failure report removed from parent request", "historical request reconstruction", "history-only rewind keeps files", "historical edits preserve current configuration"], root }
+  const result = { hostVersion: info.version, plugin, sessionID: session.id, captures: (await rpc.list({ sessionID: session.id }, options)).captures.length, requests: requests.length, checks: ["stock plugin activation", "greeting edit save stays paused without dispatch", "normal prompt after save completes with edited greeting and new question exactly once", "normal prompt admission persists no synthetic wake", "wire capture", "post-output context", "read-only document validation before file/history changes", "file restore", "canonical truncation", "save pauses", "resume", "deleted system/messages/tools/default options stay deleted", "normal prompt after fork preserves edited baseline and shares workspace", "compaction preserves edits and accepts new input", "native retries grouped into one step", "immediate retry overrides Retry-After", "fixed retry interval", "exponential retry intervals", "disabled retry sends once", "finite retry counts initial request", "unlimited retry succeeds beyond native execution cap without changing user input", "finite retry limit spans native execution caps", "terminal provider error is not promoted to retryable", "Stop cancels unlimited retry", "Pause cancels unlimited retry", "settings persistence", "original-error retry before replacement", "child failure report removed from parent request", "historical request reconstruction", "history-only rewind keeps files", "normal prompt after historical rewind and edit preserves current configuration"], retryPolicies: [...retryCases].map(([name, scenario]) => ({ name, requests: scenario.times.length, intervalsMs: scenario.times.slice(1).map((at, index) => at - scenario.times[index]) })), root }
+  result.checks.push(...mediaChecks)
   await writeFile(path.join(root, "result.json"), JSON.stringify(result, null, 2))
   console.log(JSON.stringify(result, null, 2))
 } finally {

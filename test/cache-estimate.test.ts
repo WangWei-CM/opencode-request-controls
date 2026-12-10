@@ -72,6 +72,14 @@ describe("display-only cache prefix estimate", () => {
     expect(estimateCachePrefix(document({ system: ["A\né😀", "zz"] }), ["system", 1])).toEqual(prefix(83))
   })
 
+  test("counts ASCII boundaries, lone surrogates, combining marks and emoji joiners exactly", () => {
+    const estimate = createCacheEstimator(document({
+      system: ["\u0000\u007f", "\u0080", "\ud800", "\udc00", "\ud800\udc00", "e\u0301", "👩‍💻", "x"],
+    }))
+    expect(Array.from({ length: 8 }, (_, index) => estimate(["system", index])))
+      .toEqual([0, 5, 16, 27, 38, 50, 63, 97].map(prefix))
+  })
+
   test("uses raw characters, not JSON escaping, and excludes keys and punctuation", () => {
     const value = document({ system: [{ aVeryLongKeyThatIsNotPromptText: "\"\\\n\t", anotherLongKey: "abcd" }] })
     expect(estimateCachePrefix(value, ["system", 0, "anotherLongKey"])).toEqual(prefix(50))
@@ -238,6 +246,81 @@ describe("display-only cache prefix estimate", () => {
     expect(current(["options", "enabled"])).toEqual({ percent: 0, kind: "options" })
     expect(old(["options", "temperature"])).toEqual({ percent: 0, kind: "options" })
     expect(current(["options", "temperature"])).toEqual({ percent: 100, kind: "options" })
+  })
+
+  test("immutable revisions reuse unchanged children under replaced ancestors", () => {
+    let promptReads = 0
+    let optionReads = 0
+    const unchanged = { get text() { promptReads++; return "汉😀" } }
+    const nested = { get enabled() { optionReads++; return true } }
+    const value = document({ system: [{ text: "abcd" }, unchanged], messages: ["tail"], options: { nested } })
+    const old = createCacheEstimator(value)
+    const updated = createCacheEstimator({
+      ...value,
+      system: [{ text: "abcdefgh" }, unchanged],
+      options: { ...value.options, extra: false },
+    })
+
+    expect(promptReads).toBe(1)
+    expect(optionReads).toBe(1)
+    expect(old(["system", 1, "text"])).toEqual(prefix(25))
+    expect(updated(["system", 1, "text"])).toEqual(prefix(40))
+    expect(old(["messages", 0])).toEqual(prefix(75))
+    expect(updated(["messages", 0])).toEqual(prefix(80))
+    expect(old(["options", "extra"])).toEqual({ percent: 0, kind: "options" })
+    expect(updated(["options", "extra"])).toEqual({ percent: 100, kind: "options" })
+    expect(updated(["options", "nested", "enabled"])).toEqual({ percent: 100, kind: "options" })
+    expect(promptReads).toBe(1)
+    expect(optionReads).toBe(1)
+  })
+
+  test("immutable insertions, reordering and deletions recalculate cached child offsets", () => {
+    const first = { text: "abcd" }
+    const second = { text: "汉" }
+    const value = document({ messages: [first, second] })
+    const old = createCacheEstimator(value)
+    const reordered = createCacheEstimator({ ...value, messages: [second, first, { text: "😀" }] })
+    const removed = createCacheEstimator({ ...value, messages: [first] })
+
+    expect(old(["messages", 1, "text"])).toEqual(prefix(50))
+    expect(reordered(["messages", 0, "text"])).toEqual(prefix(0))
+    expect(reordered(["messages", 1, "text"])).toEqual(prefix(33))
+    expect(reordered(["messages", 2, "text"])).toEqual(prefix(66))
+    expect(removed(["messages", 0, "text"])).toEqual(prefix(0))
+    expect(removed(["messages", 1])).toEqual(prefix(0))
+    expect(old(["messages", 1, "text"])).toEqual(prefix(50))
+  })
+
+  test("immutable object reordering keeps native key order with reused subtree indexes", () => {
+    const first = { text: "aaaa" }
+    const second = { text: "bbbb" }
+    const value = document({ tools: { first, second }, system: ["cccc"] })
+    const old = createCacheEstimator(value)
+    const updated = createCacheEstimator({ ...value, tools: { second, ["__proto__"]: first } })
+
+    expect(old(["tools", "second", "text"])).toEqual(prefix(33))
+    expect(updated(["tools", "second", "text"])).toEqual(prefix(0))
+    expect(updated(["tools", "__proto__", "text"])).toEqual(prefix(33))
+    expect(updated(["tools", "first"])).toEqual(prefix(0))
+    expect(updated(["system", 0])).toEqual(prefix(66))
+  })
+
+  test("revisiting an older document identity refreshes deeply mutated cached branches", () => {
+    const input = { type: "bbbb" }
+    const value = document({
+      tools: { read: { description: "aaaa", input } }, messages: ["cccc"], options: { nested: { enabled: true } },
+    })
+    const old = createCacheEstimator(value)
+    createCacheEstimator({ ...value, messages: ["dddd"] })
+    input.type = "b".repeat(12)
+    value.options.nested = null
+    const updated = createCacheEstimator(value)
+
+    expect(old(["messages", 0])).toEqual(prefix(66))
+    expect(updated(["messages", 0])).toEqual(prefix(80))
+    expect(old(["options", "nested", "enabled"])).toEqual({ percent: 100, kind: "options" })
+    expect(updated(["options", "nested", "enabled"])).toEqual({ percent: 0, kind: "options" })
+    expect(updated(["options", "nested"])).toEqual({ percent: 100, kind: "options" })
   })
 
   test("path indexing cannot confuse punctuation, numeric strings or array indices", () => {

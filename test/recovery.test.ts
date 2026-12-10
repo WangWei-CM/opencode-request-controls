@@ -7,7 +7,7 @@ import { Error as ToolError, type ToolHooks } from "@opencode/plugin/promise/too
 import { applyBaseline, documentFromContext } from "../src/context"
 import { installRecovery } from "../src/recovery"
 import type { Failure } from "../src/policy"
-import { Json, type Settings } from "../src/schema"
+import { Json, type NativeRetry, type Settings } from "../src/schema"
 import { createStore } from "../src/store"
 
 const child = "ses_child"
@@ -25,8 +25,9 @@ const settings: Settings = {
     autoContinue: { enabled: true, prompts: ["WRONG: matched the replacement"], maxAttempts: 2, retryPrevious: false },
   }],
 }
-type RecoveryEvent = Extract<OpenCodeEvent, { type: "session.execution.failed" | "session.step.ended" }>
+type RecoveryEvent = Extract<OpenCodeEvent, { type: "session.execution.failed" | "session.step.ended" | "session.execution.interrupted" }>
 type PromptInput = Parameters<Plugin.Context["session"]["prompt"]>[0]
+type SyntheticInput = Parameters<Plugin.Context["session"]["synthetic"]>[0]
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -38,32 +39,38 @@ function deferred<T>() {
 // awaited recovery work. This tests the real subscriber without timers or polling.
 function eventQueue() {
   type Entry = { event: RecoveryEvent, done: ReturnType<typeof deferred<void>> }
-  const queue: Entry[] = []
-  let receive: ((entry: Entry | undefined) => void) | undefined
-  let closed = false
+  type Listener = { types: string[], queue: Entry[], receive?: (entry: Entry | undefined) => void }
+  const listeners = new Set<Listener>()
   return {
     async dispatch(event: RecoveryEvent) {
-      if (closed) throw new Error("Recovery event queue is closed")
-      const entry = { event, done: deferred<void>() }
-      if (receive) { const waiting = receive; receive = undefined; waiting(entry) }
-      else queue.push(entry)
-      await entry.done.promise
+      const pending: Promise<void>[] = []
+      for (const listener of listeners) {
+        if (!listener.types.includes(event.type)) continue
+        const entry = { event, done: deferred<void>() }
+        if (listener.receive) { const waiting = listener.receive; listener.receive = undefined; waiting(entry) }
+        else listener.queue.push(entry)
+        pending.push(entry.done.promise)
+      }
+      await Promise.all(pending)
     },
-    async *subscribe({ signal }: { signal: AbortSignal }) {
+    async *subscribe({ types, signal }: { types: string[], signal: AbortSignal }) {
+      const listener: Listener = { types, queue: [] }
+      listeners.add(listener)
       const abort = () => {
-        closed = true
-        receive?.(undefined)
-        receive = undefined
+        listener.receive?.(undefined)
+        listener.receive = undefined
+        for (const entry of listener.queue) entry.done.resolve()
+        listeners.delete(listener)
       }
       signal.addEventListener("abort", abort, { once: true })
       try {
         while (!signal.aborted) {
-          const entry = queue.shift() ?? await new Promise<Entry | undefined>((resolve) => { receive = resolve })
+          const entry = listener.queue.shift() ?? await new Promise<Entry | undefined>((resolve) => { listener.receive = resolve })
           if (!entry) return
           yield entry.event
           entry.done.resolve()
         }
-      } finally { signal.removeEventListener("abort", abort) }
+      } finally { signal.removeEventListener("abort", abort); listeners.delete(listener) }
     },
   }
 }
@@ -108,6 +115,9 @@ async function harness(options: {
   records?: Map<string, SessionMessageInfo[]>,
   admit?: (input: PromptInput) => Promise<void>,
   retryPrevious?: () => Promise<void>,
+  retryCurrent?: (sessionID: string) => Promise<void>,
+  withoutRetryCurrent?: boolean,
+  synthetic?: (input: SyntheticInput) => Promise<void>,
 } = {}) {
   const data = options.data ?? new Map<string, Json>()
   const records = options.records ?? new Map<string, SessionMessageInfo[]>()
@@ -129,6 +139,7 @@ async function harness(options: {
   const hooks = new Map<string, Hook>()
   const toolHooks = new Map<string, Hook>()
   const prompts: PromptInput[] = []
+  const synthetics: SyntheticInput[] = []
   const notices: string[] = []
   const trace: string[] = []
   const entered = deferred<PromptInput>()
@@ -155,6 +166,12 @@ async function harness(options: {
         trace.push("accepted")
         return { id }
       },
+      synthetic: async (input: SyntheticInput) => {
+        synthetics.push(structuredClone(input))
+        trace.push("synthetic")
+        await options.synthetic?.(input)
+        return { id: input.id ?? `synthetic_${synthetics.length}` }
+      },
     },
     tool: { hook: async (name: string, callback: Hook) => { toolHooks.set(name, callback); return { dispose } } },
     event: { subscribe: queue.subscribe },
@@ -164,6 +181,7 @@ async function harness(options: {
     state: store.state,
     update: async (id, update) => { await store.update(id, update) },
     retryPrevious: async () => { trace.push("retryPrevious"); await options.retryPrevious?.() },
+    ...(!options.withoutRetryCurrent ? { retryCurrent: async (id) => { trace.push(`retryCurrent:${id}`); await options.retryCurrent?.(id) } } : {}),
     notify: async (id) => { notices.push(id); trace.push("notify"); notified.resolve() },
   })
   let seq = 0
@@ -174,20 +192,323 @@ async function harness(options: {
     } as RecoveryEvent)
   }
   return {
-    control, data, records, store, prompts, notices, trace, entered: entered.promise, notified: notified.promise, hook,
+    control, data, records, store, prompts, synthetics, notices, trace, entered: entered.promise, notified: notified.promise, hook,
     tool: async (event: ToolHooks["execute.after"]) => { await toolHooks.get("execute.after")!(event) },
     fail: async (id: string, error = original, sessionID = child) => {
       records.set(sessionID, [...records.get(sessionID) ?? [], failedMessage(id, error)])
       await dispatch("session.execution.failed", sessionID, error)
+      await new Promise((resolve) => setTimeout(resolve, 0))
     },
-    repeatFailure: (error = original, sessionID = child) => dispatch("session.execution.failed", sessionID, error),
+    repeatFailure: async (error = original, sessionID = child) => {
+      await dispatch("session.execution.failed", sessionID, error)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    },
     succeed: (sessionID = child) => dispatch("session.step.ended", sessionID),
+    interrupt: (sessionID = child) => dispatch("session.execution.interrupted", sessionID),
+    retry: async (attempt: number, retry = true, error = original, sessionID = child) => {
+      const event = { sessionID, agent: "build", model, error, attempt,
+        decision: retry ? { retry: true, delay: 12_345 } : { retry: false } } as SessionHooks["retry"]
+      await hook("retry", event)
+      return event.decision
+    },
     http: (body: string, init: ResponseInit = { status: 503 }, kind: SessionHttpResponse["kind"] = "primary"): SessionHttpResponse => ({
       sessionID: child, agent: "build", model, kind,
       request: new Request("https://provider.invalid/request"), response: new Response(body, init),
     } as SessionHttpResponse),
   }
 }
+
+const nativeSettings = (nativeRetry: NativeRetry): Settings => ({ enabled: true, rules: [], nativeRetry })
+type Harness = Awaited<ReturnType<typeof harness>>
+
+async function exhaustNativeCycle(h: Harness, error = original) {
+  for (let attempt = 2; attempt <= 10; attempt++) expect(await h.retry(attempt, true, error)).toMatchObject({ retry: true })
+  // At the host-approved request 11 proposal, the plugin closes its batch itself so
+  // the terminal can be correlated to an explicitly eligible failure below the host cap.
+  expect(await h.retry(11, true, error)).toEqual({ retry: false })
+}
+
+async function until(predicate: () => boolean) {
+  const deadline = Date.now() + 2_000
+  while (!predicate() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 1))
+  expect(predicate()).toBe(true)
+}
+
+describe("native retry lifecycle", () => {
+  test("legacy/default settings keep the host decision and never synthesize a continuation", async () => {
+    for (const nativeRetry of [undefined, { mode: "default" } as const]) {
+      const h = await harness({ settings: { enabled: true, rules: [], ...(nativeRetry ? { nativeRetry } : {}) } })
+      try {
+        expect(await h.retry(2)).toEqual({ retry: true, delay: 12_345 })
+        await h.retry(3, false)
+        await h.fail("msg_default_cap")
+        expect(h.synthetics).toEqual([])
+        expect(h.prompts).toEqual([])
+      } finally { h.control.dispose() }
+    }
+  })
+
+  test("disabled vetoes native retry while matching recovery rules still admit their prompt", async () => {
+    const h = await harness({ settings: { ...settings, nativeRetry: { mode: "disabled" } } })
+    try {
+      expect(await h.retry(2)).toEqual({ retry: false })
+      await h.fail("msg_disabled_native")
+      expect(h.prompts).toHaveLength(1)
+      expect(h.prompts[0].text).toBe("continue the original request")
+      expect(h.synthetics).toEqual([])
+    } finally { h.control.dispose() }
+  })
+
+  test("custom delay modes change only eligible native decisions", async () => {
+    for (const [nativeRetry, delay] of [
+      [{ mode: "immediate" }, 0], [{ mode: "fixed", delayMs: 750 }, 750], [{ mode: "exponential", delayMs: 125 }, 125],
+    ] as const) {
+      const h = await harness({ settings: nativeSettings(nativeRetry) })
+      try {
+        expect(await h.retry(2)).toEqual({ retry: true, delay })
+        const auth = { type: "provider.authentication", message: "bad key", status: 401 }
+        expect(await h.retry(3, false, auth)).toEqual({ retry: false })
+        await h.fail("msg_auth", auth)
+        expect(h.synthetics).toEqual([])
+      } finally { h.control.dispose() }
+    }
+  })
+
+  test("unlimited immediate retry crosses multiple native caps without a persisted user prompt", async () => {
+    const h = await harness({ settings: nativeSettings({ mode: "immediate" }) })
+    try {
+      for (let index = 1; index <= 3; index++) {
+        await exhaustNativeCycle(h)
+        await h.fail(`msg_cycle_${index}`)
+        await until(() => h.synthetics.length === index)
+        await h.repeatFailure()
+        expect(h.synthetics).toHaveLength(index)
+        expect(h.data.get(`recovery/${child}`)).toMatchObject({ phase: "retrying", count: index * 10, parentID: parent })
+      }
+      expect(h.prompts).toEqual([])
+      expect(h.trace.filter((entry) => entry === `retryCurrent:${child}`)).toHaveLength(3)
+      expect(h.trace).not.toContain("retryPrevious")
+      expect((await h.store.state(child)).attempts).toBe(0)
+      for (const input of h.synthetics) {
+        expect(input).toMatchObject({ sessionID: child, text: "", resume: true,
+          metadata: { source: "request-controls", kind: "wake", wake: true, nativeRetry: true } })
+        expect((await h.store.state(child)).wakeIDs).toContain(input.id!)
+      }
+    } finally { h.control.dispose() }
+  })
+
+  test("maxAttempts counts initial and retried requests across exhausted cycles", async () => {
+    const h = await harness({ settings: nativeSettings({ mode: "immediate", maxAttempts: 15 }) })
+    try {
+      await exhaustNativeCycle(h)
+      await h.fail("msg_first_cap") // Ten requests exhausted; wake admits request 11.
+      await until(() => h.synthetics.length === 1)
+      expect(await h.retry(2)).toEqual({ retry: true, delay: 0 }) // Request 12 is allowed.
+      expect(await h.retry(5)).toEqual({ retry: true, delay: 0 }) // Request 15 is allowed.
+      expect(await h.retry(6)).toEqual({ retry: false }) // Request 16 is outside the budget.
+      await h.fail("msg_budget_exhausted")
+      await h.repeatFailure()
+      expect(h.synthetics).toHaveLength(1)
+      expect(h.data.get(`recovery/${child}`)).toMatchObject({ phase: "exhausted", trigger: "msg_budget_exhausted" })
+    } finally { h.control.dispose() }
+    const once = await harness({ settings: nativeSettings({ mode: "immediate", maxAttempts: 1 }) })
+    try {
+      expect(await once.retry(2)).toEqual({ retry: false })
+      await once.fail("msg_no_retries")
+      expect(once.synthetics).toEqual([])
+    } finally { once.control.dispose() }
+  })
+
+  test("exponential delay continues its staircase across the bridge", async () => {
+    const h = await harness({ settings: nativeSettings({ mode: "exponential", delayMs: 1 }) })
+    try {
+      for (let attempt = 2; attempt <= 10; attempt++)
+        expect(await h.retry(attempt)).toEqual({ retry: true, delay: 2 ** (attempt - 2) })
+      expect(await h.retry(11)).toEqual({ retry: false })
+      await h.fail("msg_exponential_cap")
+      await until(() => h.synthetics.length === 1)
+      expect(await h.retry(2)).toEqual({ retry: true, delay: 2 ** 10 })
+    } finally { h.control.dispose() }
+  })
+
+  test("connection failures without transport hooks still count physical attempts across cycles", async () => {
+    const h = await harness({ settings: nativeSettings({ mode: "immediate", maxAttempts: 15 }) })
+    try {
+      for (let attempt = 2; attempt <= 10; attempt++) await h.retry(attempt)
+      expect(await h.retry(11)).toEqual({ retry: false })
+      await h.fail("msg_connection_cap")
+      await until(() => h.synthetics.length === 1)
+      expect(await h.retry(5)).toEqual({ retry: true, delay: 0 })
+      expect(await h.retry(6)).toEqual({ retry: false })
+      await h.fail("msg_connection_budget")
+      expect(h.synthetics).toHaveLength(1)
+    } finally { h.control.dispose() }
+  })
+
+  test("terminal 400, authentication, tool, and unclassified failures cannot inherit retry eligibility", async () => {
+    for (const error of [
+      { type: "provider.invalid-request", message: "invalid body", status: 400 },
+      { type: "provider.authentication", message: "bad key", status: 401 },
+      { type: "tool.error", message: "tool failed" },
+      { type: "unknown", message: "unexpected execution failure" },
+    ]) {
+      const h = await harness({ settings: nativeSettings({ mode: "immediate" }) })
+      try {
+        await h.retry(2)
+        expect(await h.retry(3, false, error)).toEqual({ retry: false })
+        await h.fail("msg_ineligible", error)
+        expect(h.trace).toEqual([])
+        expect(h.synthetics).toEqual([])
+      } finally { h.control.dispose() }
+    }
+    const h = await harness({ settings: nativeSettings({ mode: "immediate" }) })
+    try {
+      await h.retry(2, false)
+      await h.fail("msg_never_eligible")
+      expect(h.synthetics).toEqual([])
+    } finally { h.control.dispose() }
+  })
+
+  test("matching autoContinue takes precedence over a native bridge and emits exactly one continuation", async () => {
+    const h = await harness({ settings: { ...settings, nativeRetry: { mode: "immediate" } } })
+    try {
+      await exhaustNativeCycle(h)
+      await h.fail("msg_explicit_rule")
+      expect(h.prompts).toHaveLength(1)
+      expect(h.synthetics).toEqual([])
+      expect(h.trace).not.toContain("retryCurrent")
+    } finally { h.control.dispose() }
+  })
+
+  test("native recovery suppresses parent reports before exact replay and synthetic admission finish", async () => {
+    const replay = deferred<void>()
+    const gate = deferred<void>()
+    const h = await harness({ settings: nativeSettings({ mode: "immediate" }), retryCurrent: async () => { replay.resolve(); await gate.promise } })
+    await exhaustNativeCycle(h)
+    const running = h.fail("msg_native_pending")
+    try {
+      await replay.promise
+      const event = context([report("native_child_failure"), checkpoint(wrapper("native_child_failure"))])
+      await h.control.filterContext(event)
+      expect(h.synthetics).toEqual([])
+      expect(event.messages.map((message) => message.id)).toEqual(["msg_checkpoint"])
+      expect(text(event)).not.toContain("native_child_failure")
+      expect(h.data.get(`recovery/${child}`)).toMatchObject({ phase: "retrying", count: 10 })
+      gate.resolve()
+      await until(() => h.synthetics.length === 1)
+      await running
+      expect(h.trace).toEqual([`retryCurrent:${child}`, "synthetic", "notify"])
+    } finally { gate.resolve(); await running; h.control.dispose() }
+  })
+
+  test("pause vetoes eligible native retry and blocks terminal bridging", async () => {
+    const h = await harness({ settings: nativeSettings({ mode: "immediate" }) })
+    try {
+      await h.store.update(child, (state) => ({ ...state, paused: true }))
+      expect(await h.retry(2)).toEqual({ retry: false })
+      await h.fail("msg_native_paused")
+      expect(h.synthetics).toEqual([])
+      expect(h.trace).toEqual([])
+      expect((await h.store.state(child)).paused).toBe(true)
+    } finally { h.control.dispose() }
+  })
+
+  test("pause, Stop, new input, success, and settings edits cancel a pending native replay", async () => {
+    for (const action of ["pause", "stop", "prompt", "success", "settings"] as const) {
+      const replay = deferred<void>()
+      const gate = deferred<void>()
+      const h = await harness({ settings: nativeSettings({ mode: "immediate" }), retryCurrent: async () => { replay.resolve(); await gate.promise } })
+      await exhaustNativeCycle(h)
+      const running = h.fail(`msg_cancel_${action}`)
+      try {
+        await replay.promise
+        if (action === "pause") await h.store.update(child, (state) => ({ ...state, paused: true }))
+        if (action === "stop") await h.interrupt()
+        if (action === "prompt") await h.hook("prompt", promptEvent())
+        if (action === "success") await h.succeed()
+        if (action === "settings") await h.store.configure(nativeSettings({ mode: "default" }))
+        gate.resolve()
+        await running
+        expect(h.synthetics).toEqual([])
+        expect(h.notices).toEqual([])
+        expect(h.data.get(`recovery/${child}`)).toMatchObject({ phase: action === "success" ? "succeeded" : "exhausted" })
+        if (action === "pause") expect((await h.store.state(child)).paused).toBe(true)
+      } finally { gate.resolve(); await running; h.control.dispose() }
+    }
+  })
+
+  test("a long replay in one session does not block failure recovery in another", async () => {
+    const gate = deferred<void>()
+    const replay = deferred<void>()
+    const other = "ses_other"
+    const h = await harness({ settings: nativeSettings({ mode: "immediate" }), retryCurrent: async (id) => {
+      if (id === child) { replay.resolve(); await gate.promise }
+    } })
+    const slow = (async () => {
+      await exhaustNativeCycle(h)
+      await h.fail("msg_slow_session")
+    })()
+    try {
+      await replay.promise
+      for (let attempt = 2; attempt <= 10; attempt++) await h.retry(attempt, true, original, other)
+      expect(await h.retry(11, true, original, other)).toEqual({ retry: false })
+      await h.fail("msg_fast_session", original, other)
+      await until(() => h.synthetics.some((item) => item.sessionID === other))
+      expect(h.synthetics.some((item) => item.sessionID === other)).toBe(true)
+      expect(h.synthetics.some((item) => item.sessionID === child)).toBe(false)
+    } finally { gate.resolve(); await slow; h.control.dispose() }
+  })
+
+  test("Stop during a long bridge backoff cancels promptly and cannot be resurrected by a delayed failure", async () => {
+    const replayed = deferred<void>()
+    const h = await harness({ settings: nativeSettings({ mode: "fixed", delayMs: 2_147_483_647 }), retryCurrent: async () => { replayed.resolve() } })
+    await exhaustNativeCycle(h)
+    const running = h.fail("msg_long_backoff")
+    try {
+      await replayed.promise
+      await h.interrupt()
+      await running
+      await h.repeatFailure()
+      expect(h.synthetics).toEqual([])
+      expect(h.data.get(`recovery/${child}`)).toMatchObject({ phase: "exhausted" })
+      await h.hook("prompt", promptEvent())
+      expect(await h.retry(2)).toEqual({ retry: true, delay: 2_147_483_647 })
+    } finally { h.control.dispose(); await running }
+  })
+
+  test("a new manual input or successful step resets the native physical request budget", async () => {
+    for (const action of ["prompt", "success"] as const) {
+      const h = await harness({ settings: nativeSettings({ mode: "exponential", delayMs: 3, maxAttempts: 2 }) })
+      try {
+        expect(await h.retry(2)).toEqual({ retry: true, delay: 3 })
+        expect(await h.retry(3)).toEqual({ retry: false })
+        if (action === "prompt") await h.hook("prompt", promptEvent())
+        else await h.succeed()
+        expect(await h.retry(2)).toEqual({ retry: true, delay: 3 })
+      } finally { h.control.dispose() }
+    }
+  })
+
+  test("missing or failed exact replay is reported as a blocker instead of a fabricated unlimited retry", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {})
+    try {
+      for (const withoutRetryCurrent of [true, false]) {
+        const h = await harness({ settings: nativeSettings({ mode: "immediate" }), withoutRetryCurrent,
+          retryCurrent: async () => { throw new Error("The exact failed request is unavailable") } })
+        try {
+          await exhaustNativeCycle(h)
+          await h.fail("msg_no_exact_request")
+          expect(h.synthetics).toEqual([])
+          expect(h.prompts).toEqual([])
+          expect(h.trace).not.toContain("retryPrevious")
+          expect(h.data.get(`recovery/${child}`)).toMatchObject({ phase: "exhausted" })
+        } finally { h.control.dispose() }
+      }
+      expect(warn).toHaveBeenCalledWith("[request-controls] Recovery could not be admitted:", "Native retry continuation requires an exact failed-request capture (retryCurrent is unavailable)")
+      expect(warn).toHaveBeenCalledWith("[request-controls] Recovery could not be admitted:", "The exact failed request is unavailable")
+    } finally { warn.mockRestore() }
+  })
+})
 
 describe("installed recovery lifecycle", () => {
   test("matches the original HTTP error before rewriting and recovers from a rewritten execution failure", async () => {

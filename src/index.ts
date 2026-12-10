@@ -17,11 +17,14 @@ export default Plugin.define({
       state: async (sessionID) => (await pending).state(sessionID),
       update: async (sessionID, transform) => (await pending).update(sessionID, transform),
       retryPrevious: async (sessionID) => (await pending).retryPrevious(sessionID),
+      retryCurrent: async (sessionID, assistantMessageID) => (await pending).retryCurrent(sessionID, assistantMessageID),
       notify: async (sessionID) => (await pending).notify(sessionID),
     })
     const controls: CaptureController = await installCapture(ctx, {
       snapshots: createSnapshots(ctx.location.directory),
       filterContext: recovery.filterContext,
+      cancelRecovery: recovery.cancelPending,
+      cancelRecoveries: recovery.cancelAllPending,
       onError: () => console.warn("[request-controls] Capture could not be completed; request history may be unavailable."),
       httpRequest: async (event, document) => { const baseline = (await controls.state(event.sessionID)).baseline; return rewriteHttp(event, document, !!baseline && !baseline.inherit?.includes("options")) },
       webSocketSend: async (event, document) => { const baseline = (await controls.state(event.sessionID)).baseline; return rewriteWebSocket(event, document, !!baseline && !baseline.inherit?.includes("options")) },

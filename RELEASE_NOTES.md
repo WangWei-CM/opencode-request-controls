@@ -1,3 +1,28 @@
+# v0.1.3
+
+Make long requests easier to edit, with a simpler default view and less work when opening or switching tabs.
+
+- Enable simple mode by default: edit meaningful text, instructions, tool arguments and results without type selectors, IDs, opaque provider metadata or wrapper indentation. Switching views preserves hidden fields.
+- Keep the message identifier, tabs and search above the scrolling content. Search across all pages of the selected tab, with cancellable background work.
+- Limit long text by default; very large fields render a short preview until explicitly opened for full editing. Paginate large collections and expand deep fields on demand.
+- Reuse cached prefix estimates across immutable edits. Load request summaries without full saved baselines, and fetch wire evidence only when opened.
+- Load captured requests directly; for older uncaptured requests, try the active server context before reading history only as far as the selected step.
+- Use two columns for short fields in the full view, group save/revert/fork actions, remove redundant explanatory text and horizontal divider lines, and leave space above the dialog for the window title bar.
+- Preserve keyboard focus while editing search results and keep text-editing keys inside the editor.
+- Validate edited documents before restoring files or removing later conversation history.
+- Resume a paused edited conversation when the user submits a new prompt, without adding a synthetic wake or dispatching twice.
+- Add model retry strategies: OpenCode default, immediate, fixed, exponential and disabled. Blank total-attempt limit means unlimited; custom policies continue the same failed request across the host's native execution cap through public APIs.
+- Preserve edits, prior outputs and inherited configuration during same-request retries; only replay failures with no text, reasoning or tool output. Pause and fresh manual input cancel the retry chain; Stop interrupts an active request. Keyword recovery rules remain separately configurable.
+- Run custom retries in batches of ten requests, ending each batch while the host still approves retry, then continue with a new execution and a cumulative attempt limit.
+- Adopt completed host compaction summaries in edited sessions while retaining the selected original edit for inspection and Fork, preventing the full baseline from expanding after every compaction.
+- Restore media with the host's public asset constructor or message codec when a native host media bridge is available, preserving attachment bytes, filenames and metadata across the installed plugin's separate AI bundle. A cold text-only hook containing only metadata-spread plain objects still has no public 2.4.2 media decoder; see `VALIDATION.md`.
+
+The release passes full TypeScript checking, 223 tests (1 skipped), the production server and GUI build, and the GUI interaction suite. GUI and stock-host validation are recorded in `VALIDATION.md`; the 600-message fixture covers cross-page edits, hidden-field preservation and tab switching. Timings are fixture measurements, not a guarantee for every live session.
+
+Known limitation: after a cold plugin start, restoring saved images can still fail if the current host window contains only metadata-spread plain text messages and no host media bridge has been captured. The regression suite records this as an expected failure. Existing history, images and selected edits are preserved. See `VALIDATION.md` for the tested paths and public API limits.
+
+Download `opencode-request-controls-0.1.3.zip` and extract it to your configured plugin directory. The archive includes runtime bundles and requires no dependency installation. This release does not change your local plugin enablement setting.
+
 # v0.1.2
 
 Enable controls for requests created before plugin installation.
@@ -40,4 +65,4 @@ Standalone request controls for stock OpenCode Desktop 2.4.2.
 
 Download `opencode-request-controls-0.1.0.zip`, extract it, and add its directory to `plugins` in the global OpenCode configuration. The ZIP includes runtime dependencies; no separate dependency installation is required. See README.md for installation and VALIDATION.md for test coverage and API limits.
 
-Automatic retry rollback changes future model context; stock server plugins cannot delete native history. Internal resume messages and past failures may remain visible in native history/logs. Edited baselines retain their full context across compaction, so long sessions may need manual trimming. WebSocket behavior has module coverage; live transport validation uses HTTP/SSE.
+Automatic retry rollback changes future model context; stock server plugins cannot delete native history. Internal resume messages and past failures may remain visible in native history/logs. Edited sessions follow the host's compacted summary in subsequent requests; the selected source edit remains available for inspection and Fork. WebSocket behavior has module coverage; live transport validation uses HTTP/SSE.

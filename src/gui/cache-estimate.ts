@@ -2,12 +2,52 @@ import type { Document, Json } from "../schema"
 
 type Path = readonly (string | number)[]
 
+type IndexedNode = {
+  units: number
+  children?: ReadonlyMap<string | number, { offset: number; node: IndexedNode }>
+}
+
+const emptyNode: IndexedNode = { units: 0 }
+let promptNodes = new WeakMap<object, IndexedNode>()
+let optionNodes = new WeakMap<object, IndexedNode>()
+const indexedDocuments = new WeakSet<Document>()
+
 // Integer quarter-units avoid rounding individual values: ASCII = 1/4,
 // each non-ASCII Unicode code point (including an emoji) = 1.
 function textUnits(text: string): number {
   let units = 0
-  for (const character of text) units += character.codePointAt(0)! <= 0x7f ? 1 : 4
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index)
+    units += code <= 0x7f ? 1 : 4
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(index + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) index++
+    }
+  }
   return units
+}
+
+function indexNode(value: Json, cache: WeakMap<object, IndexedNode>, weighted: boolean): IndexedNode {
+  if (value === null || typeof value !== "object") {
+    if (!weighted) return emptyNode
+    return { units: typeof value === "string" ? textUnits(value) : String(value).length }
+  }
+  const cached = cache.get(value)
+  if (cached) return cached
+
+  let units = 0
+  const children = new Map<string | number, { offset: number; node: IndexedNode }>()
+  const append = (key: string | number, item: Json): void => {
+    const node = indexNode(item, cache, weighted)
+    children.set(key, { offset: units, node })
+    units += node.units
+  }
+  if (Array.isArray(value)) value.forEach((item, index) => append(index, item))
+  else for (const [key, item] of Object.entries(value)) append(key, item)
+
+  const node = { units, children }
+  cache.set(value, node)
+  return node
 }
 
 /**
@@ -26,36 +66,43 @@ function textUnits(text: string): number {
  * as a display ceiling only; actual option changes/cache eligibility are decided
  * by the provider. Missing options paths still return 0 with kind "options".
  * The index is a snapshot with no retained document references or mutations.
- * Build it once per document revision (e.g. in a GUI createMemo); later queries
- * only look up their path and never traverse the document again. Recreate the
- * estimator after any edits/insertions/deletions, including in-place mutations.
+ * New immutable document revisions reuse weakly cached subtree indexes; only
+ * changed ancestors and leaves are rebuilt. Reusing a document identity forces
+ * a fresh index for compatibility with in-place edits, including nested edits.
+ * Shared branches between different document identities must stay immutable.
+ * Build once per revision (e.g. in a GUI createMemo); queries follow indexed
+ * children in O(path length), without serializing paths or reading the document.
  */
 export function createCacheEstimator(document: Document): (path: Path) => { percent: number; kind: "prefix" | "options" } {
-  // JSON array encoding preserves string/number distinctions and punctuation in
-  // keys; a dot-joined key would collide for ["a.b", "c"] and ["a", "b.c"].
-  const offsets = new Map<string, number>()
-  const optionPaths = new Set<string>()
-  let total = 0
-  const visit = (value: Json, path: Path, options = false): void => {
-    const key = JSON.stringify(path)
-    if (options) optionPaths.add(key)
-    else offsets.set(key, total)
-    if (Array.isArray(value)) {
-      value.forEach((item, index) => visit(item, [...path, index], options))
-    } else if (value !== null && typeof value === "object") {
-      for (const [key, item] of Object.entries(value)) visit(item, [...path, key], options)
-    } else if (!options) {
-      total += textUnits(typeof value === "string" ? value : String(value))
-    }
+  // Identity reuse can hide arbitrary nested mutations. Do not trust any cached
+  // descendant in that case; existing estimator snapshots remain independent.
+  if (indexedDocuments.has(document)) {
+    promptNodes = new WeakMap()
+    optionNodes = new WeakMap()
   }
-  for (const key of ["tools", "system", "messages"] as const) visit(document[key], [key])
-  visit(document.options, ["options"], true)
+  indexedDocuments.add(document)
+
+  const roots = new Map<string, { offset: number; node: IndexedNode }>()
+  let total = 0
+  for (const key of ["tools", "system", "messages"] as const) {
+    const node = indexNode(document[key], promptNodes, true)
+    roots.set(key, { offset: total, node })
+    total += node.units
+  }
+  roots.set("options", { offset: 0, node: indexNode(document.options, optionNodes, false) })
 
   return (path) => {
-    const key = JSON.stringify(path)
-    if (path[0] === "options") return { percent: optionPaths.has(key) ? 100 : 0, kind: "options" }
-    const prefix = offsets.get(key)
-    return { percent: total > 0 && prefix !== undefined ? Math.max(0, Math.min(100, Math.floor(prefix * 100 / total))) : 0, kind: "prefix" }
+    const kind = path[0] === "options" ? "options" : "prefix"
+    let child = typeof path[0] === "string" ? roots.get(path[0]) : undefined
+    if (!child) return { percent: 0, kind }
+    let prefix = child.offset
+    for (let index = 1; index < path.length; index++) {
+      child = child.node.children?.get(path[index]!)
+      if (!child) return { percent: 0, kind }
+      prefix += child.offset
+    }
+    if (kind === "options") return { percent: 100, kind }
+    return { percent: total > 0 ? Math.max(0, Math.min(100, Math.floor(prefix * 100 / total))) : 0, kind }
   }
 }
 

@@ -8,6 +8,7 @@ import { Annotations } from "./metrics"
 
 // This is a standalone browser fixture, not an alternative production host.
 const calls: Array<{ method: string; input: unknown }> = []
+const fetches: Array<{ sessionID: string; captureID: string; includeWire?: boolean }> = []
 const listeners = new Map<string, Set<(event: unknown) => void>>()
 const captures: Record<string, Capture> = Object.fromEntries(["main", "child"].map((id) => [id, {
   id: `capture-${id}`, sessionID: id, assistantMessageID: "z-assistant", created: 1_800_000_000_000,
@@ -23,6 +24,18 @@ const captures: Record<string, Capture> = Object.fromEntries(["main", "child"].m
 }]))
 const older: Capture = { ...structuredClone(captures.main), id: "capture-main-older", assistantMessageID: "old-assistant", created: captures.main.created - 1000 }
 older.document.messages = [{ role: "user", content: [{ type: "text", text: "Question older" }] }]
+const large = new URLSearchParams(location.search).has("large")
+if (large) {
+  const body = "Long history payload 中文 😀\n".repeat(512)
+  older.document.messages = Array.from({ length: 600 }, (_, index) => ({ role: "user", content: [{ type: "text", text: `Message ${index + 1}\n${body}` }] }))
+  older.document.tools = Object.fromEntries(Array.from({ length: 160 }, (_, index) => [`tool_${index}`, { description: `Tool ${index}`, parameters: { type: "object", properties: {} } }]))
+  older.wire = [{ transport: "http", at: older.created, body: JSON.stringify(older.document) }]
+  const first = older.document.messages[0] as Record<string, Json>
+  first.metadata = { experimental: { instructions: [{ key: "core/codemode", text: "Nested instruction ".repeat(1000) }] } }
+  const content = first.content as Json[]
+  ;(content[0] as Record<string, Json>).providerMetadata = { fixture: { reasoningEncryptedContent: "opaque".repeat(150000) } }
+  older.wire = [{ transport: "http", at: older.created, body: JSON.stringify(older.document) }]
+}
 const sessionCaptures = (sessionID: string) => sessionID === "main" ? [older, captures.main] : [captures[sessionID]]
 // Reconstructed requests can be fetched without changing the native-history action fixture.
 const historyCaptures = new Map<string, Capture>()
@@ -32,10 +45,17 @@ const paused = new Set<string>()
 const record = (method: string, input: unknown) => { calls.push({ method, input: JSON.parse(JSON.stringify(input)) }) }
 const notify = (event: string, data: unknown) => listeners.get(event)?.forEach((handler) => handler({ data }))
 const rpc = {
-  list: async (input: { sessionID: string }) => ({ captures: sessionCaptures(input.sessionID), state: { paused: paused.has(input.sessionID), attempts: 0, suppressReports: [], wakeIDs: [] } }),
-  get: async (input: { sessionID: string; captureID: string }) => structuredClone(sessionCaptures(input.sessionID).find((value) => value.id === input.captureID) ?? historyCaptures.get(historyKey(input.sessionID, input.captureID))!),
+  list: async (input: { sessionID: string }) => ({ captures: sessionCaptures(input.sessionID).map(({ document, wire, originalMessageIDs, ...summary }) => summary), state: { paused: paused.has(input.sessionID), attempts: 0, suppressReports: [], wakeIDs: [] } }),
+  get: async (input: { sessionID: string; captureID: string; includeWire?: boolean }) => {
+    fetches.push({ ...input })
+    const capture = sessionCaptures(input.sessionID).find((value) => value.id === input.captureID) ?? historyCaptures.get(historyKey(input.sessionID, input.captureID))!
+    return structuredClone(input.includeWire === false ? { ...capture, wire: [] } : capture)
+  },
   reconstruct: async (input: { sessionID: string; assistantMessageID: string; history?: Json[] }) => {
     record("reconstruct", input)
+    const existing = historyCaptures.get(historyKey(input.sessionID, input.assistantMessageID))
+    if (existing) return structuredClone(existing)
+    if (!input.history) throw { type: "REQUEST_CONTROLS_HISTORY_REQUIRED", message: "REQUEST_CONTROLS_HISTORY_REQUIRED", data: {} }
     const capture: Capture = {
       id: input.assistantMessageID, sessionID: input.sessionID, assistantMessageID: input.assistantMessageID,
       created: 1, model: { providerID: "fixture", id: "model" }, status: "completed", provenance: "history", filesAvailable: false,
@@ -50,6 +70,12 @@ const rpc = {
     return structuredClone(capture)
   },
   pause: async (input: { sessionID: string }) => { record("pause", input); paused.add(input.sessionID); return { ...input, paused: true } },
+  validate: async (input: { sessionID: string; captureID: string; document: Capture["document"] }) => {
+    record("validate", { sessionID: input.sessionID, captureID: input.captureID })
+    const invalid = input.document.messages.some((message) => message !== null && typeof message === "object" && !Array.isArray(message) && Array.isArray(message.content) && message.content.some((part) => part !== null && typeof part === "object" && !Array.isArray(part) && part.type === "tool-call" && !part.name))
+    if (invalid) throw new Error("Invalid tool name")
+    return { valid: true as const }
+  },
   resume: async (input: { sessionID: string }) => { record("resume", input); paused.delete(input.sessionID); return { ...input, paused: false } },
   rewind: async (input: { sessionID: string; assistantMessageID: string }) => { record("rewind", input); paused.add(input.sessionID); return { sessionID: input.sessionID, paused: true } },
   restoreFiles: async (input: unknown) => { record("restoreFiles", input); throw new Error("git restore failed: fixture index.lock exists") },
@@ -144,7 +170,9 @@ function Fixture() {
   const slot = read<Slot>(Slot)
   const command = read<Command>(Command)
   const props = { get session() { return session() }, tab: panel.list({ session: session(), screen: {} as PanelProps["screen"], open: ["requests"] })[0]!, screen: {} } as PanelProps
-  Object.assign(window, { fixture: { calls, emit: notify } })
+  Object.assign(window, { fixture: {
+    calls, fetches, emit: notify, largeBytes: large ? older.wire[0].body.length : 0,
+  } })
 
   return <div id="fixture-session">
     <style>{read<string>(Style)}</style>

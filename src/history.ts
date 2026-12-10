@@ -12,11 +12,13 @@ const decodeWindow = Schema.decodeUnknownSync(Schema.toCodecJson(Schema.Array(Me
 
 /** Rebuild editable context from the public transcript, never claim a wire capture. */
 export function reconstructCapture(sessionID: string, assistantID: string, input: readonly unknown[]): Capture {
-  const records = input.map((record) => encodeRecord(decodeRecord(record)) as unknown as SessionMessageInfo)
-  const cutoff = records.findIndex((record) => record.id === assistantID && record.type === "assistant")
+  // Locate the boundary before decoding payloads: later tool output and attachments
+  // are irrelevant, and must not be normalized or validated for this selection.
+  const cutoff = input.findIndex((record) => record !== null && typeof record === "object" && !Array.isArray(record) &&
+    "id" in record && record.id === assistantID && "type" in record && record.type === "assistant")
   if (cutoff < 0) throw new Error("The selected assistant is no longer in the conversation")
-  const selected = records[cutoff] as Extract<SessionMessageInfo, { type: "assistant" }>
-  const prefix = records.slice(0, cutoff + 1)
+  const prefix = input.slice(0, cutoff + 1).map((record) => encodeRecord(decodeRecord(record)) as unknown as SessionMessageInfo)
+  const selected = prefix[cutoff] as Extract<SessionMessageInfo, { type: "assistant" }>
   const checkpoint = prefix.findLastIndex((record) => record.type === "compaction" && record.status === "completed")
   const messages = prefix.slice(Math.max(0, checkpoint)).filter((record) => !isWake(record)).flatMap((record): Message[] => {
     let result: Message[] = []

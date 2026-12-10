@@ -52,6 +52,7 @@ describe("canonical conversation boundaries", () => {
 
 function services(events: string[], overrides: Partial<ChangeServices> = {}): ChangeServices {
   return {
+    validate: async () => { events.push("validate") },
     pause: async () => { events.push("pause") },
     messages: async () => { events.push("messages"); return [{ id: "z-selected", type: "assistant" }, { id: "a-next", type: "user" }] },
     restore: async () => { events.push("restore"); return { restored: true } },
@@ -77,37 +78,42 @@ describe("save and manual-revert sequencing", () => {
   test("pauses, restores, truncates only later messages, commits, then stores the document", async () => {
     const events: string[] = []
     await changeRequest(services(events), "z-selected", document, true)
-    expect(events).toEqual(["pause", "messages", "restore", "stage:a-next", "commit", "save"])
+    expect(events).toEqual(["validate", "pause", "messages", "restore", "stage:a-next", "commit", "save"])
   })
   test("a latest capture needs no native revert stage or commit", async () => {
     const events: string[] = []
     await changeRequest(services(events, { messages: async () => [{ id: "z-selected", type: "assistant" }] }), "z-selected", document, false)
-    expect(events).toEqual(["pause", "save"])
+    expect(events).toEqual(["validate", "pause", "save"])
   })
   test("file failure leaves the document and later messages untouched, then permits conversation-only retry", async () => {
     const events: string[] = []
     const api = services(events, { restore: async () => { events.push("restore"); throw new Error("snapshot unavailable") } })
     await expect(changeRequest(api, "z-selected", document, true)).rejects.toThrow("restoreFailed")
-    expect(events).toEqual(["pause", "messages", "restore"])
+    expect(events).toEqual(["validate", "pause", "messages", "restore"])
     expect(document.options).toEqual({ temperature: 0.4, max_tokens: 4096, stream: true })
     events.length = 0
     await changeRequest(api, "z-selected", document, false)
-    expect(events).toEqual(["pause", "messages", "stage:a-next", "commit", "save"])
+    expect(events).toEqual(["validate", "pause", "messages", "stage:a-next", "commit", "save"])
   })
   test("a false restoration result also stops before truncation", async () => {
     const events: string[] = []
     await expect(changeRequest(services(events, { restore: async () => ({ restored: false }) }), "z-selected", document, true)).rejects.toThrow("restoreFailed")
-    expect(events).toEqual(["pause", "messages"])
+    expect(events).toEqual(["validate", "pause", "messages"])
   })
   test("a stale capture never restores files or truncates the session", async () => {
     const events: string[] = []
     await expect(changeRequest(services(events), "missing", document, true)).rejects.toThrow("boundaryMissing")
-    expect(events).toEqual(["pause", "messages"])
+    expect(events).toEqual(["validate", "pause", "messages"])
   })
   test("native commit failure never saves a new baseline", async () => {
     const events: string[] = []
     await expect(changeRequest(services(events, { commit: async () => { throw new Error("commit failed") } }), "z-selected", document, false)).rejects.toThrow("commit failed")
-    expect(events).toEqual(["pause", "messages", "stage:a-next"])
+    expect(events).toEqual(["validate", "pause", "messages", "stage:a-next"])
+  })
+  test("invalid document stops before pausing, restoring files or changing history", async () => {
+    const events: string[] = []
+    await expect(changeRequest(services(events, { validate: async () => { events.push("validate"); throw new Error("Invalid tool name") } }), "z-selected", document, true)).rejects.toThrow("Invalid tool name")
+    expect(events).toEqual(["validate"])
   })
 })
 
@@ -163,6 +169,27 @@ describe("settings editor", () => {
       expect(() => settingsFromDraft(true, [{ ...draftRule(), keyword: "error", maxAttempts }])).toThrow(SettingsError)
     }
     expect(() => settingsFromDraft(true, [{ ...draftRule(), keyword: " " }])).toThrow("keywordRequired")
+  })
+  test("round-trips retry strategies, preserves rules, and removes the default override", () => {
+    const rule = { ...draftRule(), keyword: "timeout", continueEnabled: true, prompts: ["continue"] }
+    for (const mode of ["immediate", "fixed", "exponential", "disabled", "default"] as const) {
+      const saved = settingsFromDraft(true, [rule], { mode, delayMs: "250", maxAttempts: "" })
+      expect(saved.rules[0]?.autoContinue.prompts).toEqual(["continue"])
+      expect(saved.nativeRetry).toEqual(mode === "default" ? undefined :
+        mode === "fixed" || mode === "exponential" ? { mode, delayMs: 250 } : { mode })
+    }
+    expect(settingsFromDraft(false, [], { mode: "immediate", delayMs: "", maxAttempts: "3" }))
+      .toEqual({ enabled: false, rules: [], nativeRetry: { mode: "immediate", maxAttempts: 3 } })
+  })
+  test("rejects invalid native retry limits and intervals before saving", () => {
+    for (const limit of ["0", "-1", "1.5", "Infinity", "9007199254740992"]) {
+      expect(() => settingsFromDraft(true, [], { mode: "immediate", delayMs: "0", maxAttempts: limit })).toThrow("attemptsInvalid")
+    }
+    for (const delay of ["", "-1", "0.5", "Infinity", "2147483648"]) {
+      expect(() => settingsFromDraft(true, [], { mode: "fixed", delayMs: delay, maxAttempts: "" })).toThrow("retryDelayInvalid")
+    }
+    expect(settingsFromDraft(true, [], { mode: "fixed", delayMs: "0", maxAttempts: "1" }).nativeRetry)
+      .toEqual({ mode: "fixed", delayMs: 0, maxAttempts: 1 })
   })
   test("reordering does not mutate the original list", () => {
     const values = ["a", "b", "c"]

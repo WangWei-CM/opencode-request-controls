@@ -29,9 +29,17 @@ export const Rule = z.object({
 }).strict()
 export type Rule = z.infer<typeof Rule>
 
+export const NativeRetry = z.object({
+  mode: z.enum(["default", "immediate", "fixed", "exponential", "disabled"]),
+  delayMs: z.number().int().safe().nonnegative().optional(),
+  maxAttempts: z.number().int().safe().positive().optional(),
+}).strict()
+export type NativeRetry = z.infer<typeof NativeRetry>
+
 export const Settings = z.object({
   enabled: z.boolean(),
   rules: z.array(Rule),
+  nativeRetry: NativeRetry.optional(),
 }).strict()
 export type Settings = z.infer<typeof Settings>
 export const defaultSettings: Settings = { enabled: true, rules: [] }

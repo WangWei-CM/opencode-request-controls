@@ -1,10 +1,11 @@
 import type { OpenCodeEvent, SessionMessageInfo } from "@opencode/client"
+import { isDeepStrictEqual } from "node:util"
 import type { Plugin } from "@opencode/plugin"
-import type { SessionCompaction, SessionContext, SessionHttpRequest, SessionWebSocketSend } from "@opencode/plugin/promise/session"
-import { Controls } from "./rpc"
+import type { SessionCompaction, SessionContext, SessionHttpRequest, SessionPrompt, SessionWebSocketSend } from "@opencode/plugin/promise/session"
+import { Controls, HISTORY_REQUIRED } from "./rpc"
 import { Capture, type Document, type InheritedSection, type SessionState, type WireRequest } from "./schema"
 import { reconstructCapture } from "./history"
-import { appendAssistant, applyBaseline, contextCursor, documentFromContext, json, validateDocument } from "./context"
+import { appendAssistant, applyBaseline, contextCursor, documentFromContext, isWake, json, validateDocument } from "./context"
 import { createStore } from "./store"
 
 export interface Snapshots {
@@ -18,6 +19,10 @@ export interface CaptureOptions {
   httpRequest?(event: SessionHttpRequest, document: Document): Promise<void> | void
   webSocketSend?(event: SessionWebSocketSend, document: Document): Promise<void> | void
   filterContext?(event: SessionContext): Promise<void> | void
+  /** Invalidate pending automatic recoveries before a manual pause or resume. */
+  cancelRecovery?(sessionID: string): void
+  /** Invalidate pending recovery work after a settings change. */
+  cancelRecoveries?(): void
   /** Errors here are operational diagnostics, never replacement model prompts. */
   onError?(error: unknown): void
 }
@@ -35,6 +40,7 @@ interface Step {
   request: Document
   originalMessageIDs: string[]
   historyIDs: string[]
+  coveredHistoryIDs: string[]
   wire: WireRequest[]
   beforeTree?: string
   afterTree?: string
@@ -46,6 +52,37 @@ interface Step {
 }
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
+
+type Checkpoint = Extract<SessionMessageInfo, { type: "compaction", status: "completed" }>
+
+function hasCheckpoint(messages: readonly unknown[], checkpoint: Checkpoint): boolean {
+  const window = checkpoint.native?.messages
+  const plain = (value: unknown) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return value
+    const { metadata, ...message } = json(value) as Record<string, ReturnType<typeof json>>
+    return message
+  }
+  if (Array.isArray(window)) {
+    if (!window.length) return false
+    const expected = window.map(plain)
+    const actual = messages.map(plain)
+    return actual.some((_, index) => expected.every((message, offset) => isDeepStrictEqual(message, actual[index + offset])))
+  }
+  return messages.some((message) => message !== null && typeof message === "object" &&
+    !Array.isArray(message) && "id" in message && message.id === checkpoint.id)
+}
+
+/** Bound consumption by the raw hook, including anonymous chronological system/tool messages. */
+function coveredHistory(messages: SessionContext["messages"], records: SessionMessageInfo[]) {
+  const ids = new Set(messages.flatMap((message) => message.id ? [message.id] : []))
+  const calls = new Set(messages.filter((message) => message.role === "tool").flatMap((message) => message.content.map((part) => part.id)))
+  const cutoff = records.findLastIndex((record) => ids.has(record.id) ||
+    (record.type === "system" && messages.some((message) => message.role === "system" && message.content.length === 1 &&
+      message.content[0].type === "text" && message.content[0].text === record.text)) ||
+    (record.type === "assistant" && record.content.some((part) => part.type === "tool" && calls.has(part.id))) ||
+    (record.type === "compaction" && record.status === "completed" && hasCheckpoint(messages, record)))
+  return records.slice(0, cutoff + 1)
+}
 
 /** Only raised if a cancelled hook's JS promise unwinds after the runtime abandoned it. */
 export class PausedError extends Error {
@@ -104,9 +141,14 @@ export async function installCapture(ctx: Plugin.Context, options: CaptureOption
   }
   const afterSnapshot = (step: Step) => step.after ??= snapshot(step, "afterTree")
 
-  const remember = async (document: Document, state: SessionState, records: SessionMessageInfo[], sessionID: string) => {
+  const remember = async (document: Document, state: SessionState, records: SessionMessageInfo[], sessionID: string, covered = records) => {
     if (!state.baseline) return
+    const checkpoint = records.findLast((record): record is Checkpoint => record.type === "compaction" && record.status === "completed")
+    if (checkpoint && !state.baseline.originalMessageIDs.includes(checkpoint.id) &&
+      !hasCheckpoint(document.messages, checkpoint)) return
     const cursor = contextCursor(document, records)
+    const consumed = new Set(covered.map((record) => record.id))
+    cursor.originalMessageIDs = cursor.originalMessageIDs.filter((id) => consumed.has(id))
     const expected = JSON.stringify(state.baseline)
     await update(sessionID, (current) => {
       // A concurrent Save or newer context owns the cursor; never overwrite its edit.
@@ -119,12 +161,8 @@ export async function installCapture(ctx: Plugin.Context, options: CaptureOption
     const records = await history(event.sessionID)
     applyBaseline(event, state, records)
     await filterContext?.(event)
-    if (!state.baseline) return
-    const document = documentFromContext(event)
-    if (!state.baseline.inherit?.includes("options")) document.options = structuredClone(state.baseline.document.options)
-    // Running compaction rows are already projected before this hook, and keep their ID
-    // when completed. The core appends its own summary instructions after this hook.
-    await remember(document, state, records, event.sessionID)
+    // Keep the old cursor until the core has written its completed summary. onContext
+    // adopts that compacted transcript before applying the baseline again.
   }
 
   const persist = async (step: Step, records?: SessionMessageInfo[]) => {
@@ -155,20 +193,60 @@ export async function installCapture(ctx: Plugin.Context, options: CaptureOption
     if (step.discarded) return
     step.saved = capture
     const state = await store.state(step.sessionID)
-    if (state.baseline?.cursor && JSON.stringify(state.baseline.cursor.document) === JSON.stringify(step.request))
-      await remember(capture.document, state, entries.slice(0, cutoff + 1), step.sessionID)
+    if (state.baseline?.cursor && JSON.stringify(state.baseline.cursor.document) === JSON.stringify(step.request)) {
+      // Completion covers this assistant, but cannot jump over input missing from its request.
+      const covered = new Set(step.coveredHistoryIDs)
+      const prefix = entries.slice(0, cutoff)
+      if (prefix.every((entry) => covered.has(entry.id)))
+        await remember(capture.document, state, entries.slice(0, cutoff + 1), step.sessionID)
+    }
     await notify(step.sessionID)
   }
 
   const onContext = async (event: SessionContext) => {
-    const state = await store.state(event.sessionID)
+    const incoming = event.messages.slice()
+    let state = await store.state(event.sessionID)
     if (state.paused) return blocked(event.sessionID)
     const records = await history(event.sessionID)
+    const baseline = state.baseline
+    const covered = coveredHistory(incoming, records)
+    if (baseline) {
+      const source = baseline.cursor ?? baseline
+      const original = new Set(source.originalMessageIDs)
+      const checkpoint = records.findLast((record): record is Checkpoint => record.type === "compaction" && record.status === "completed")
+      const completedCompaction = checkpoint !== undefined && !original.has(checkpoint.id)
+      const originalWasReplaced = source.originalMessageIDs.some((id) => !records.some((record) => record.id === id))
+      const liveCheckpoint = checkpoint && hasCheckpoint(incoming, checkpoint)
+      // An older hook can finish after background compaction. Its transcript and the public
+      // history then describe different windows: never label old content with the new IDs.
+      // Also repair cursors written by that race in earlier versions (checkpoint consumed,
+      // but its replay window is absent from the cursor and the selected saved edit).
+      const staleCursor = checkpoint && baseline.cursor && original.has(checkpoint.id) &&
+        !hasCheckpoint(source.document.messages, checkpoint) && !baseline.originalMessageIDs.includes(checkpoint.id)
+      if (liveCheckpoint && ((completedCompaction && originalWasReplaced) || staleCursor)) {
+        // Native compaction has replaced part of the edited conversation window. Keep the
+        // selected document for Edit/Fork, but advance its effective cursor to the summary
+        // so future requests do not restore the full pre-compaction transcript.
+        const effective = documentFromContext(event)
+        const cursor = contextCursor(validateDocument({ ...source.document,
+          messages: effective.messages.filter((message) => !isWake(message, state.wakeIDs)) }), records)
+        const coveredIDs = new Set(covered.map((record) => record.id))
+        cursor.originalMessageIDs = cursor.originalMessageIDs.filter((id) => coveredIDs.has(id))
+        const expected = JSON.stringify(baseline)
+        await update(event.sessionID, (current) => {
+          if (current.baseline && JSON.stringify(current.baseline) === expected) current.baseline.cursor = cursor
+        })
+        state = await store.state(event.sessionID)
+      }
+    }
     applyBaseline(event, state, records)
     await filterContext?.(event)
     const document = documentFromContext(event)
     if (state.baseline && !state.baseline.inherit?.includes("options")) document.options = structuredClone(state.baseline.document.options)
-    await remember(document, state, records, event.sessionID)
+    const consumed = new Set([...((state.baseline?.cursor ?? state.baseline)?.originalMessageIDs ?? []),
+      ...covered.map((record) => record.id)])
+    const coverage = records.filter((record) => consumed.has(record.id))
+    await remember(document, state, records, event.sessionID, coverage)
     const groups = sessions.get(event.sessionID) ?? []
     const ids = records.map((record) => record.id)
 
@@ -205,9 +283,10 @@ export async function installCapture(ctx: Plugin.Context, options: CaptureOption
     if (step) {
       if (pendingID) step.assistantMessageID = pendingID
       step.request = document
+      step.coveredHistoryIDs = coverage.map((record) => record.id)
     } else {
       step = { sessionID: event.sessionID, created: Date.now(), model: Capture.shape.model.parse(json(event.model)),
-        request: document, originalMessageIDs: ids, historyIDs: ids, wire: [] }
+        request: document, originalMessageIDs: ids, historyIDs: ids, coveredHistoryIDs: coverage.map((record) => record.id), wire: [] }
       groups.push(step)
       sessions.set(event.sessionID, groups)
       await snapshot(step, "beforeTree")
@@ -256,6 +335,7 @@ export async function installCapture(ctx: Plugin.Context, options: CaptureOption
   }
 
   const pause = async (sessionID: string) => {
+    options.cancelRecovery?.(sessionID)
     await update(sessionID, (state) => { state.paused = true })
     // Published promise hooks use interruptible Effect.promise. Do not await the gate here:
     // interrupt its owning runtime fiber first, then release the abandoned JS closure.
@@ -309,6 +389,33 @@ export async function installCapture(ctx: Plugin.Context, options: CaptureOption
     return { sessionID, paused: true }
   }
   const latest = async (sessionID: string) => (await store.all(sessionID))[0]
+  const retryCurrent = async (sessionID: string, expectedAssistantMessageID?: string) => {
+    const records = await history(sessionID)
+    const failed = records.findLast((record) => record.type === "assistant")
+    if (failed?.type !== "assistant" || !failed.error) throw new Error("No failed model request is available to retry")
+    if (expectedAssistantMessageID !== undefined && failed.id !== expectedAssistantMessageID)
+      throw new Error("The failed request changed before it could be retried")
+    if (failed.content.some((part) => part.type !== "text" || part.text.length > 0))
+      throw new Error("The failed request already produced output; automatic replay would repeat it")
+    const cutoff = records.findIndex((record) => record.id === failed.id)
+    if (records.slice(cutoff + 1).some((record) => record.type === "user"))
+      throw new Error("New input superseded the failed request")
+    // Execution-failed can be consumed before the capture subscriber persists the step.
+    // Its in-memory pre-output request is already available at the context hook.
+    const step = (sessions.get(sessionID) ?? []).findLast((item) => !item.discarded && item.assistantMessageID === failed.id)
+      ?? current.get(sessionID)
+    const request = step && !step.discarded && (!step.assistantMessageID || step.assistantMessageID === failed.id)
+      ? step.request : await store.request(sessionID, failed.id)
+    if (!request) throw new Error("The failed model request was not captured")
+    const cursor = { document: request, originalMessageIDs: records.slice(0, cutoff + 1).map((record) => record.id) }
+    await update(sessionID, (state) => {
+      if (state.paused) throw new Error("The session is paused")
+      // Keep the selected edit and inheritance intact; only advance the effective
+      // context past this failed output. No tools or file snapshots are replayed.
+      if (state.baseline) state.baseline.cursor = cursor
+      else state.baseline = { captureID: failed.id, ...cursor, inherit: ["system", "tools", "options"] }
+    })
+  }
   const retryPrevious = async (sessionID: string) => {
     // Recovery's separate event subscriber can run before our terminal event is consumed.
     // Prefer the in-memory request with a durably completed assistant in that case.
@@ -359,6 +466,7 @@ export async function installCapture(ctx: Plugin.Context, options: CaptureOption
     })
   }
   const resume = async (sessionID: string) => {
+    options.cancelRecovery?.(sessionID)
     const id = `msg_request-controls-wake-${crypto.randomUUID()}`
     // A new user message might already be sitting in the paused gate. Cancel that execution,
     // then admit exactly one synthetic wake, rather than releasing two concurrent calls.
@@ -378,21 +486,46 @@ export async function installCapture(ctx: Plugin.Context, options: CaptureOption
     return { sessionID, paused: false }
   }
 
+  const onPrompt = async (event: SessionPrompt) => {
+    // Recovery prompts must respect the pause. A user submitting a new prompt
+    // explicitly continues the edited conversation with that input as its wake.
+    if (event.metadata?.source === "request-controls" || !(await store.state(event.sessionID)).paused) return
+    await ctx.session.interrupt({ sessionID: event.sessionID, resume: false })
+    release(event.sessionID)
+    await update(event.sessionID, (state) => { state.paused = false })
+    release(event.sessionID)
+    await notify(event.sessionID)
+  }
+
+  registrations.push(await ctx.session.hook("prompt", onPrompt))
   registrations.push(await ctx.session.hook("context", onContext))
   registrations.push(await ctx.session.hook("http.request", onHttp))
   registrations.push(await ctx.session.hook("experimental.ws.send", onWebSocket))
   const rpc = await ctx.rpc.register(Controls, {
-    list: async ({ sessionID }) => ({ captures: await store.list(sessionID), state: await store.state(sessionID) }),
-    get: async ({ sessionID, captureID }) => store.get(sessionID, captureID),
-    reconstruct: async ({ sessionID, assistantMessageID, history: transcript }) => {
-      // GUI can supply the full public paginated transcript, including messages
-      // before the latest compaction that session.context no longer returns.
+    list: async ({ sessionID, includeBaseline }) => ({ captures: await store.list(sessionID), state: await store.state(sessionID, includeBaseline) }),
+    get: async ({ sessionID, captureID, includeWire }) => store.get(sessionID, captureID, includeWire),
+    reconstruct: async ({ sessionID, assistantMessageID, history: transcript }, { error }) => {
       await ctx.session.get({ sessionID })
-      const existing = (await store.all(sessionID)).find((capture) => capture.assistantMessageID === assistantMessageID)
+      const existing = await store.find(sessionID, assistantMessageID, false)
       if (existing) return existing
-      const capture = reconstructCapture(sessionID, assistantMessageID, transcript ?? await history(sessionID))
+      // Most selections are in the active context. Ask the GUI for a paginated
+      // prefix only when the selected assistant is absent (e.g. before compaction).
+      let records: readonly unknown[]
+      if (transcript === undefined) {
+        const context = await history(sessionID)
+        if (!context.some((record) => record.id === assistantMessageID && record.type === "assistant"))
+          return error(HISTORY_REQUIRED, HISTORY_REQUIRED, {})
+        records = context
+      } else records = transcript
+      const capture = reconstructCapture(sessionID, assistantMessageID, records)
       await store.put(capture)
       return capture
+    },
+    validate: async ({ sessionID, captureID, document }) => {
+      await ctx.session.get({ sessionID })
+      if (!await store.find(sessionID, captureID, false)) throw new Error("Request capture not found in this session")
+      validateDocument(document)
+      return { valid: true as const }
     },
     pause: async ({ sessionID }) => pause(sessionID),
     save: async ({ sessionID, captureID, document, inherit }) => save(sessionID, captureID, document, inherit),
@@ -424,6 +557,7 @@ export async function installCapture(ctx: Plugin.Context, options: CaptureOption
     settings: async () => store.settings(),
     configure: async (input) => {
       const settings = await store.configure(input)
+      options.cancelRecoveries?.()
       await rpc.events.emit("settingsUpdated", {})
       return settings
     },
@@ -442,11 +576,11 @@ export async function installCapture(ctx: Plugin.Context, options: CaptureOption
   })())
 
   return {
-    store, settings: store.settings, state: store.state, update, retryPrevious, notify, latest,
+    store, settings: store.settings, state: store.state, update, retryCurrent, retryPrevious, notify, latest,
     setContextFilter(filter: CaptureOptions["filterContext"]) { filterContext = filter },
     pause, save, resume,
     /** Deterministic lifecycle entry points also make integration tests independent of global module mocks. */
-    onContext, onCompaction, onHttp, onWebSocket, handleEvent,
+    onPrompt, onContext, onCompaction, onHttp, onWebSocket, handleEvent,
     async dispose() {
       disposed = true
       abort.abort()

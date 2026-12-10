@@ -3,9 +3,9 @@ import { For, Show, createMemo, createSignal, createUniqueId, onCleanup, onMount
 import { Portal } from "solid-js/web"
 import { Controls } from "../rpc"
 import type { Capture, Document, InheritedSection, Json } from "../schema"
-import { allMessages, changeRequest, ControlError, describeControlError, errorText, formatDocument, nextMessage, parseDocument, rewindConversation } from "./helpers"
+import { allMessages, changeRequest, ControlError, describeControlError, errorText, nextMessage, parseDocument, rewindConversation } from "./helpers"
 import { text, type CopyKey } from "./i18n"
-import { DocumentEditor } from "./document-editor"
+import { DocumentEditor, type EditorValue } from "./document-editor"
 import { ScrollOverview } from "./scroll-overview"
 
 export function RequestPanel(props: PanelProps) {
@@ -27,7 +27,7 @@ function SessionPanel(props: { session: MountedSession }) {
 
   const data = createLatest(
     () => ({ client: props.session.server.client, revision: revision() }),
-    ({ client }, signal) => client.rpc(Controls).list({ sessionID: props.session.id }, { signal }),
+    ({ client }, signal) => client.rpc(Controls).list({ sessionID: props.session.id, includeBaseline: false }, { signal }),
   )
   createKeyed(() => props.session.server.client, (client) => {
     onCleanup(client.rpc(Controls).events.on("updated", (event) => {
@@ -103,7 +103,7 @@ function CaptureLoader(props: { session: MountedSession; captureID: string } & A
   const t = (key: CopyKey) => text(ctx.locale.locale(), key)
   const capture = createLatest(
     () => props.session.server.client,
-    (client, signal) => client.rpc(Controls).get({ sessionID: props.session.id, captureID: props.captureID }, { signal }),
+    (client, signal) => client.rpc(Controls).get({ sessionID: props.session.id, captureID: props.captureID, includeWire: false }, { signal }),
   )
   return <>
     <Show when={capture.loading}><p role="status">{t("loading")}</p></Show>
@@ -126,20 +126,30 @@ function HistoryActions(props: { session: MountedSession; assistantMessageID: st
   const [notice, setNotice] = createSignal("")
   const [forkID, setForkID] = createSignal<string>()
   const [prepared, setPrepared] = createSignal<Capture>()
+  const [loadingEdit, setLoadingEdit] = createSignal(false)
+  let editAbort: AbortController | undefined
   const options = { signal: ctx.signal }
   let alive = true
-  onCleanup(() => { alive = false })
+  onCleanup(() => { alive = false; editAbort?.abort() })
   const rpc = () => props.session.server.client.rpc(Controls)
   const messages = () => allMessages((page) => props.session.server.client.message.list({ sessionID: props.session.id, ...page }, options))
   async function edit() {
     if (busy()) return
-    setBusy(true); setFailure("")
+    editAbort = new AbortController()
+    const editOptions = { signal: AbortSignal.any([ctx.signal, editAbort.signal]) }
+    setBusy(true); setFailure(""); setLoadingEdit(true)
     try {
-      const history = await messages()
-      const capture = await rpc().reconstruct({ sessionID: props.session.id, assistantMessageID: props.assistantMessageID, history: history as unknown as Json[] }, options)
-      if (alive) setPrepared(capture)
-    } catch (error) { if (alive) setFailure(describeControlError(error, t)) }
-    finally { if (alive) setBusy(false) }
+      let capture: Capture
+      const input = { sessionID: props.session.id, assistantMessageID: props.assistantMessageID }
+      try { capture = await rpc().reconstruct(input, editOptions) }
+      catch (error) {
+        if (!errorText(error).includes("REQUEST_CONTROLS_HISTORY_REQUIRED")) throw error
+        const history = await allMessages((page) => props.session.server.client.message.list({ sessionID: props.session.id, ...page }, editOptions), props.assistantMessageID)
+        capture = await rpc().reconstruct({ ...input, history: history as unknown as Json[] }, editOptions)
+      }
+      if (alive && !editOptions.signal.aborted) setPrepared(capture)
+    } catch (error) { if (alive && !editOptions.signal.aborted) setFailure(describeControlError(error, t)) }
+    finally { if (alive && !editOptions.signal.aborted) { setBusy(false); setLoadingEdit(false) } }
   }
   async function act(action: "revert" | "fork") {
     if (busy()) return
@@ -174,6 +184,7 @@ function HistoryActions(props: { session: MountedSession; assistantMessageID: st
     <Show when={busy()}><span role="status">{t("busy")}</span></Show>
     <Show when={failure()}><p role="alert" class="rc-error">{failure()}</p></Show>
     <Show when={notice()}><p role="status">{notice()}</p></Show>
+    <Show when={loadingEdit()}><EditDialog close={() => { editAbort?.abort(); setBusy(false); setLoadingEdit(false) }}><p role="status">{t("loading")}</p></EditDialog></Show>
   </>}>{(capture) => <CaptureEditor session={props.session} capture={capture} busy={busy()} setBusy={setBusy} refresh={() => {}} compact initialAction="edit" />}</Show>
 }
 
@@ -184,11 +195,12 @@ function CapturedActions(props: { session: MountedSession; captureID: string }) 
   const [busy, setBusy] = createSignal(false)
   const capture = createLatest(
     () => action() && { client: props.session.server.client, action: action() },
-    ({ client }, signal) => client.rpc(Controls).get({ sessionID: props.session.id, captureID: props.captureID }, { signal }),
+    ({ client }, signal) => client.rpc(Controls).get({ sessionID: props.session.id, captureID: props.captureID, includeWire: false }, { signal }),
   )
   return <Show when={capture.latest} keyed fallback={<>
     <DirectActions busy={capture.loading} edit={() => setAction("edit")} revert={() => setAction("revert")} fork={() => setAction("fork")} />
     <Show when={capture.loading}><span role="status">{t("loading")}</span></Show>
+    <Show when={capture.loading && action() === "edit"}><EditDialog close={() => setAction(undefined)}><p role="status">{t("loading")}</p></EditDialog></Show>
     <Show when={capture.error}><span role="alert" class="rc-error">{errorText(capture.error)}</span><button type="button" onClick={() => setAction(undefined)}>{t("close")}</button></Show>
   </>}>{(value) => <CaptureEditor session={props.session} capture={value} busy={busy()} setBusy={setBusy} refresh={() => {}} compact initialAction={action()} />}</Show>
 }
@@ -225,9 +237,14 @@ function EditDialog(props: { close(): void; children: JSX.Element }) {
 function CaptureEditor(props: { session: MountedSession; capture: Capture; compact?: boolean; initialAction?: "edit" | "revert" | "fork" } & ActionState) {
   const ctx = usePlugin()
   const t = (key: CopyKey) => text(ctx.locale.locale(), key)
-  const original = formatDocument(props.capture.document)
-  const [draft, setDraft] = createSignal(original)
-  const [saved, setSaved] = createSignal(original)
+  const original = props.capture.document
+  const [draft, setDraft] = createSignal<EditorValue>(original)
+  const [saved, setSaved] = createSignal<EditorValue>(original)
+  const [evidenceOpen, setEvidenceOpen] = createSignal(false)
+  const evidence = createLatest(
+    () => evidenceOpen() && props.session.server.client,
+    (client, signal) => client.rpc(Controls).get({ sessionID: props.session.id, captureID: props.capture.id }, { signal }),
+  )
   const [restore, setRestore] = createSignal(props.capture.filesAvailable)
   const [inherit, setInherit] = createSignal<InheritedSection[]>(props.capture.inherit ?? [])
   const [savedInherit, setSavedInherit] = createSignal<InheritedSection[]>(props.capture.inherit ?? [])
@@ -246,12 +263,14 @@ function CaptureEditor(props: { session: MountedSession; capture: Capture; compa
   const rpc = () => props.session.server.client.rpc(Controls)
   const messages = () => allMessages((page) => props.session.server.client.message.list({ sessionID: input.sessionID, ...page }, options))
   const describe = (error: unknown) => describeControlError(error, t)
-
   async function change(kind: "save" | "revert", withoutFiles = false) {
     if (busy()) return
+    const draftAtSave = draft()
+    const inheritAtSave = kind === "revert" ? props.capture.inherit ?? [] : [...inherit()]
     let document: Document
     try {
-      document = kind === "save" ? parseDocument(draft()) : props.capture.document
+      const current = draft()
+      document = kind === "save" ? typeof current === "string" ? parseDocument(current) : current : props.capture.document
     } catch (error) {
       setFailure(`${t("invalidDocument")}: ${errorText(error)}`)
       return
@@ -262,19 +281,19 @@ function CaptureEditor(props: { session: MountedSession; capture: Capture; compa
     setRetry(undefined)
     try {
       await changeRequest({
+        validate: (document) => rpc().validate({ ...input, document }, options),
         pause: () => rpc().pause({ sessionID: input.sessionID }, options),
         messages,
         restore: () => rpc().restoreFiles(input, options),
         stage: (messageID) => props.session.server.client.session.revert.stage({ sessionID: input.sessionID, messageID, files: false }, options),
         commit: () => props.session.server.client.session.revert.commit({ sessionID: input.sessionID }, options),
-        save: (document) => rpc().save({ ...input, document, ...(props.capture.provenance === "history" ? { inherit: kind === "revert" ? props.capture.inherit ?? [] : inherit() } : {}) }, options),
+        save: (document) => rpc().save({ ...input, document, ...(props.capture.provenance === "history" ? { inherit: inheritAtSave } : {}) }, options),
       }, props.capture.assistantMessageID, document, !withoutFiles && restore())
       if (!alive || ctx.signal.aborted) return
-      const formatted = formatDocument(document)
-      setDraft(formatted)
-      setSaved(formatted)
+      if (kind === "revert") setDraft(document)
+      setSaved(kind === "save" ? draftAtSave : document)
       if (kind === "revert") setInherit(props.capture.inherit ?? [])
-      setSavedInherit([...inherit()])
+      setSavedInherit([...inheritAtSave])
       setNotice(t(kind === "save" ? "saved" : props.capture.provenance === "history" ? "historyReverted" : "reverted"))
     } catch (error) {
       if (!alive || ctx.signal.aborted) return
@@ -325,7 +344,6 @@ function CaptureEditor(props: { session: MountedSession; capture: Capture; compa
 
   const editor = () => (
     <article class="rc-capture" aria-busy={busy()}>
-      <div class="rc-muted rc-identifiers"><code>{props.capture.assistantMessageID}</code></div>
       <Show when={props.capture.provenance === "history"}>
         <p class="rc-muted">{t("historyReconstructed")}</p>
         <div class="rc-history-inherit">
@@ -338,44 +356,51 @@ function CaptureEditor(props: { session: MountedSession; capture: Capture; compa
       </Show>
       <Show when={props.capture.error}><details class="rc-evidence"><summary>{t("requestError")}</summary><pre>{props.capture.error}</pre></details></Show>
       <div class="rc-field">
-        <span class="rc-label-row">{t("editor")} <Show when={draft() !== saved() || JSON.stringify(inherit()) !== JSON.stringify(savedInherit())}><span class="rc-badge">{t("dirty")}</span></Show></span>
-        <DocumentEditor value={draft()} onChange={(value) => {
+        <DocumentEditor heading={<>
+          <div class="rc-muted rc-identifiers"><code>{props.capture.assistantMessageID}</code></div>
+          <Show when={draft() !== saved() || JSON.stringify(inherit()) !== JSON.stringify(savedInherit())}><span class="rc-badge">{t("dirty")}</span></Show>
+        </>} value={draft()} onChange={(value, section) => {
           if (props.capture.provenance === "history") {
             try {
-              const next = parseDocument(value)
+              const next = typeof value === "string" ? parseDocument(value) : value
               let previous: Document
-              try { previous = parseDocument(draft()) } catch { previous = props.capture.document }
-              setInherit((current) => current.filter((section) => JSON.stringify(previous[section]) === JSON.stringify(next[section])))
+              const current = draft()
+              try { previous = typeof current === "string" ? parseDocument(current) : current } catch { previous = props.capture.document }
+              setInherit((current) => current.filter((key) => section ? key !== section : JSON.stringify(previous[key]) === JSON.stringify(next[key])))
             } catch { /* Keep raw JSON and inheritance until it can be parsed. */ }
           }
           setDraft(value)
         }} busy={busy()} unknownCache={props.capture.provenance === "history"} />
       </div>
-      <div class="rc-actions"><button type="button" disabled={busy() || (draft() === original && JSON.stringify(inherit()) === JSON.stringify(props.capture.inherit ?? []))} onClick={() => { setDraft(original); setInherit(props.capture.inherit ?? []) }}>{t("resetDraft")}</button></div>
-      <p class="rc-warning">{t("destructive")}</p>
+      <div class="rc-actions">
+        <button type="button" disabled={busy() || (draft() === original && JSON.stringify(inherit()) === JSON.stringify(props.capture.inherit ?? []))} onClick={() => { setDraft(original); setInherit(props.capture.inherit ?? []) }}>{t("resetDraft")}</button>
+      </div>
       <label class="rc-check"><input type="checkbox" checked={restore()} disabled={busy() || !props.capture.filesAvailable} onChange={(event) => setRestore(event.currentTarget.checked)} /><span>{t("restore")}</span></label>
       <Show when={!props.capture.filesAvailable}><p class="rc-muted">{t("noSnapshot")}</p></Show>
       <Show when={props.capture.snapshotError}><p class="rc-muted">{props.capture.snapshotError}</p></Show>
       <div class="rc-actions">
-        <button class="rc-primary" type="button" disabled={busy()} onClick={() => void change("save")}>{t("save")}</button>
-        <button type="button" disabled={busy()} onClick={() => void change("revert")}>{t(props.capture.provenance === "history" ? "historyReset" : "revert")}</button>
+        <button class="rc-primary" type="button" title={t("destructive")} disabled={busy()} onClick={() => void change("save")}>{t("save")}</button>
+        <button type="button" title={t("destructive")} disabled={busy()} onClick={() => void change("revert")}>{t(props.capture.provenance === "history" ? "historyReset" : "revert")}</button>
+        <button type="button" title={t("sharedWorkspace")} disabled={busy()} onClick={() => void fork()}>{t(pendingFork() ? "retryFork" : "fork")}</button>
       </div>
       <Show when={busy()}><p role="status">{t("busy")}</p></Show>
       <Show when={failure()}><p class="rc-error" role="alert">{failure()}</p></Show>
       <Show when={retry()}>{(kind) => <button type="button" disabled={busy()} onClick={() => { setRestore(false); void change(kind(), true) }}>{t("retryWithoutFiles")}</button>}</Show>
       <Show when={notice()}><p role="status">{notice()}</p></Show>
-      <p class="rc-muted">{t("sharedWorkspace")}</p>
       <Show when={pendingFork()}><p class="rc-muted">{t("forkID")}: <code>{pendingFork()}</code></p></Show>
-      <button type="button" disabled={busy()} onClick={() => void fork()}>{t(pendingFork() ? "retryFork" : "fork")}</button>
-      <details class="rc-evidence">
+      <details class="rc-evidence" onToggle={(event) => setEvidenceOpen(event.currentTarget.open)}>
         <summary>{t("wire")}</summary>
-        <Show when={props.capture.wire.length > 0} fallback={<p class="rc-muted">{t("noWire")}</p>}>
-          <For each={props.capture.wire}>{(wire) => (
+        <Show when={evidenceOpen()}>
+          <Show when={evidence.loading}><p role="status">{t("loading")}</p></Show>
+          <Show when={evidence.error}><p role="alert">{errorText(evidence.error)}</p></Show>
+          <Show when={(evidence.latest?.wire ?? []).length > 0} fallback={<p class="rc-muted">{t("noWire")}</p>}>
+          <For each={evidence.latest?.wire ?? []}>{(wire) => (
             <label class="rc-field">
               <span>{wire.transport === "http" ? "HTTP" : "WebSocket"} · {new Date(wire.at).toLocaleString(ctx.locale.locale() || "zh-CN")}</span>
               <textarea class="rc-json rc-wire" readOnly spellcheck={false} value={wire.body} />
             </label>
           )}</For>
+          </Show>
         </Show>
       </details>
     </article>

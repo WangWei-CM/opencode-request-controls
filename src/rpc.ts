@@ -4,14 +4,21 @@ import {
   Capture, CaptureInput, ControlResult, Document, InheritedSection, Json, ListResult, SessionInput, Settings,
 } from "./schema"
 
+export const HISTORY_REQUIRED = "REQUEST_CONTROLS_HISTORY_REQUIRED"
+
 export const Controls = Rpc.define({
   id: "request-controls",
   methods: {
-    list: { input: SessionInput, output: ListResult },
-    get: { input: CaptureInput, output: Capture },
+    list: { input: SessionInput.extend({ includeBaseline: z.boolean().optional() }).strict(), output: ListResult },
+    get: { input: CaptureInput.extend({ includeWire: z.boolean().optional() }).strict(), output: Capture },
     reconstruct: {
       input: SessionInput.extend({ assistantMessageID: z.string().min(1), history: z.array(Json).optional() }).strict(),
       output: Capture,
+      errors: { [HISTORY_REQUIRED]: z.object({}).strict() },
+    },
+    validate: {
+      input: CaptureInput.extend({ document: Document }).strict(),
+      output: z.object({ valid: z.literal(true) }).strict(),
     },
     pause: { input: SessionInput, output: ControlResult },
     save: {

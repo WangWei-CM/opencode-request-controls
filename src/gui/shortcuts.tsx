@@ -21,7 +21,7 @@ function SessionShortcuts(props: {
   const [revision, refresh] = createSignal(0)
   const data = createLatest(
     () => props.active && { client: props.session.server.client, revision: revision() },
-    ({ client }, signal) => client.rpc(Controls).list({ sessionID: props.session.id }, { signal }),
+    ({ client }, signal) => client.rpc(Controls).list({ sessionID: props.session.id, includeBaseline: false }, { signal }),
   )
   createKeyed(() => props.active && props.session.server.client, (client) => {
     onCleanup(client.rpc(Controls).events.on("updated", (event) => {
@@ -59,7 +59,10 @@ function SessionShortcuts(props: {
       observer?.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-rm-message"] })
       observed = root
     }
-    const badges = new Set(props.active && root
+    // Wait for the capture index before choosing each button's loader. Creating
+    // history controllers while the index is still loading sends captured calls
+    // through reconstruction for the lifetime of that controller.
+    const badges = new Set(props.active && data.latest && root
       ? root.querySelectorAll<HTMLElement>(".rm-gutter-layer .rm-gutter-badge[data-rm-message]")
       : [])
     const available = new Set(captures().values())

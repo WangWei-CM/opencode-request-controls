@@ -1,6 +1,5 @@
 import {
-  JsonSchema, Message, SystemPart, ToolCallPart, ToolEntry, ToolResultPart,
-  type AssistantMessage,
+  AssistantMessage, JsonSchema, Media, Message, SystemPart, ToolCallPart, ToolEntry, ToolResultPart, UserMessage,
 } from "@opencode/ai/effect"
 import type { SessionContext } from "@opencode/plugin/promise/session"
 import type { SessionMessageInfo } from "@opencode/client"
@@ -17,6 +16,45 @@ const decodeHookTool = Schema.decodeUnknownSync(hookTool)
 /** JSON round-trip also preserves public Media.Asset's documented JSON representation. */
 export const json = (value: unknown): Json => Json.parse(JSON.parse(JSON.stringify(value)))
 
+let hostAsset: typeof Media.Asset | undefined
+let hostMessageMedia: ((message: Message) => Message) | undefined
+
+/** AI is bundled into installed plugins, so its Asset class differs from the host's.
+ * Retain a live Asset constructor or a message's public Schema.Class JSON codec.
+ * Spread metadata erases that message class: a cold, text-only spread window has
+ * neither bridge, and 2.4.2's public plugin exports expose no host media codec.
+ * Keep the local codec for validation and persistence; never rewrite saved media. */
+function hostMedia(messages: SessionContext["messages"]) {
+  const asset = messages.filter((message) => message.role === "user" || message.role === "assistant")
+    .flatMap((message) => message.content.filter((part) => part.type === "media"))
+    .find((part) => part.type === "media" && part.media.constructor !== Media.Asset)
+  if (asset?.type === "media") hostAsset = asset.media.constructor as typeof Media.Asset
+  if (hostAsset) {
+    const Asset = hostAsset
+    return (message: Message): Message => message.role !== "user" && message.role !== "assistant" ? message :
+      { ...message, content: message.content.map((part) => part.type !== "media" ? part :
+        { ...part, media: new Asset({ source: part.media.source, info: part.media.info,
+          providerMetadata: part.media.providerMetadata }) }) } as Message
+  }
+  const sample = messages.find((message) => (message.role === "user" || message.role === "assistant") &&
+    message.constructor !== UserMessage && message.constructor !== AssistantMessage &&
+    Schema.isSchema(message.constructor))
+  if (!sample) return hostMessageMedia ?? ((message: Message) => message)
+  // Both host roles expose the same MediaPart codec. The public Schema.Class
+  // constructor retains its JSON codec even across the plugin bundle boundary.
+  const decode = Schema.decodeUnknownSync(Schema.toCodecJson(sample.constructor as unknown as typeof UserMessage))
+  const role = sample.role
+  hostMessageMedia = (message: Message): Message => {
+    if (message.role !== "user" && message.role !== "assistant") return message
+    const parts = message.content.filter((part) => part.type === "media")
+    if (!parts.length) return message
+    const restored = decode(json({ role, content: parts })).content
+    let index = 0
+    return { ...message, content: message.content.map((part) => part.type === "media" ? restored[index++]! : part) } as Message
+  }
+  return hostMessageMedia
+}
+
 export function validateDocument(value: unknown): Document {
   const document = Document.parse(value)
   document.system.forEach((part) => decodeSystem(part))
@@ -30,6 +68,9 @@ export function validateDocument(value: unknown): Document {
 }
 
 export function documentFromContext(context: SessionContext): Document {
+  // A capture before the first edit can be the last context that still carries
+  // a host class. Remember it even when no baseline has been installed yet.
+  hostMedia(context.messages)
   return validateDocument(json({
     version: 1,
     system: context.system,
@@ -39,10 +80,14 @@ export function documentFromContext(context: SessionContext): Document {
   }))
 }
 
-export const isWake = (message: { id?: string; metadata?: Record<string, unknown> }, wakeIDs: readonly string[] = []) =>
-  (message.metadata?.source === "request-controls" &&
-    (message.metadata.kind === "wake" || message.metadata.wake === true)) ||
-  (message.id !== undefined && wakeIDs.includes(message.id))
+export const isWake = (message: unknown, wakeIDs: readonly string[] = []) => {
+  if (message === null || typeof message !== "object" || Array.isArray(message)) return false
+  const record = message as Record<string, unknown>
+  const metadata = record.metadata !== null && typeof record.metadata === "object" && !Array.isArray(record.metadata)
+    ? record.metadata as Record<string, unknown> : undefined
+  return (metadata?.source === "request-controls" && (metadata.kind === "wake" || metadata.wake === true)) ||
+    (typeof record.id === "string" && wakeIDs.includes(record.id))
+}
 
 /** Anonymous tool result messages belong to their preceding stored assistant, not to a new turn. */
 function owners(history: readonly SessionMessageInfo[]) {
@@ -88,13 +133,14 @@ export function newerMessages(
 /** Replace, do not merge: deleted system parts, messages, tools and option keys remain deleted. */
 export function applyBaseline(context: SessionContext, state: SessionState, history: readonly SessionMessageInfo[]) {
   context.messages = context.messages.filter((message) => !isWake(message, state.wakeIDs))
+  const restoreMedia = hostMedia(context.messages)
   if (!state.baseline) return
   const source = state.baseline.cursor ?? state.baseline
   const baseline = validateDocument(source.document)
   const additions = newerMessages(context.messages, history, source.originalMessageIDs)
   if (!state.baseline.inherit?.includes("system")) context.system = baseline.system.map((part) => decodeSystem(part))
   context.messages = [...baseline.messages.map((message) => {
-    const decoded = decodeMessage(message)
+    const decoded = restoreMedia(decodeMessage(message))
     // Preserve the host's provenance across saved baselines and forks. Recovery relies on
     // this structured metadata to recognize a subagent report after applying the edit.
     const metadata = message !== null && typeof message === "object" && !Array.isArray(message) ? message.metadata : undefined

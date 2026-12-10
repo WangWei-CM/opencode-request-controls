@@ -1,6 +1,32 @@
 import { usePlugin } from "@opencode/plugin/gui"
 import { createEffect, createSignal, onCleanup } from "solid-js"
 
+const previewSelector = "textarea, input:not([type=checkbox]):not([type=hidden]), select, .rc-field-name, .rc-cache-estimate, .rc-identifiers, .rc-label-row, p, summary, [role=tab]"
+const maxPreviewChars = 4096
+const maxPreviewLines = 64
+
+/** Read only a small prefix, without joining an element's entire text subtree. */
+function previewText(node: HTMLElement, limit: number): string {
+  if (node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement) return node.value.slice(0, limit)
+  if (node instanceof HTMLSelectElement) {
+    const selected = node.selectedOptions.item(0)
+    return selected ? previewText(selected, limit) : ""
+  }
+  let text = ""
+  let current: Node | null = node.firstChild
+  for (let visited = 0; current && visited < 64 && text.length < limit; visited++) {
+    const hidden = current instanceof HTMLElement && (current.hidden || current.getAttribute("aria-hidden") === "true" || current.style.display === "none")
+    if (current.nodeType === Node.TEXT_NODE) text += (current as Text).data.slice(0, limit - text.length)
+    if (!hidden && current.firstChild) {
+      current = current.firstChild
+      continue
+    }
+    while (current && current !== node && !current.nextSibling) current = current.parentNode
+    current = current && current !== node ? current.nextSibling : null
+  }
+  return text
+}
+
 /** A compressed view of the actual controls and text in the dialog's scroll body. */
 export function ScrollOverview(props: { target: HTMLElement | undefined }) {
   const ctx = usePlugin()
@@ -15,12 +41,10 @@ export function ScrollOverview(props: { target: HTMLElement | undefined }) {
     if (!target || !track) return
     const max = Math.max(0, target.scrollHeight - target.clientHeight)
     const height = Math.min(track.clientHeight, Math.max(18, track.clientHeight * target.clientHeight / Math.max(1, target.scrollHeight)))
-    setViewport({
-      top: max ? target.scrollTop / max * (track.clientHeight - height) : 0,
-      height,
-      value: Math.round(target.scrollTop),
-      max,
-    })
+    const top = max ? target.scrollTop / max * (track.clientHeight - height) : 0
+    const value = Math.round(target.scrollTop)
+    setViewport((previous) => previous.top === top && previous.height === height && previous.value === value && previous.max === max
+      ? previous : { top, height, value, max })
   }
 
   function seek(clientY: number, offset: number) {
@@ -36,63 +60,148 @@ export function ScrollOverview(props: { target: HTMLElement | undefined }) {
     const target = props.target
     if (!target) return
     let frame = 0
+    let redraw = true
+    let next: Element | null = null
+    let context: CanvasRenderingContext2D | null = null
+    let scaleX = 1
+    let scaleY = 1
+
+    // Walk incrementally instead of querying/measuring every control in one frame.
+    function following(node: Element, descend: boolean): Element | null {
+      if (descend && node.firstElementChild) return node.firstElementChild
+      let current: Element | null = node
+      while (current && current !== target) {
+        if (current.nextElementSibling) return current.nextElementSibling
+        current = current.parentElement
+      }
+      return null
+    }
+
     const draw = () => {
       frame = 0
-      const width = track.clientWidth
-      const height = track.clientHeight
-      if (!width || !height) return
-      const ratio = window.devicePixelRatio || 1
-      canvas.width = Math.round(width * ratio)
-      canvas.height = Math.round(height * ratio)
-      const context = canvas.getContext("2d")
+      if (redraw) {
+        redraw = false
+        next = null
+        updateViewport()
+        const width = track.clientWidth
+        const height = track.clientHeight
+        if (!width || !height) return
+        const ratio = window.devicePixelRatio || 1
+        const pixelWidth = Math.round(width * ratio)
+        const pixelHeight = Math.round(height * ratio)
+        if (canvas.width !== pixelWidth) canvas.width = pixelWidth
+        if (canvas.height !== pixelHeight) canvas.height = pixelHeight
+        context = canvas.getContext("2d")
+        if (!context) return
+        context.setTransform(ratio, 0, 0, ratio, 0, 0)
+        context.clearRect(0, 0, width, height)
+        scaleX = Math.max(1, width - 6) / Math.max(1, target.scrollWidth)
+        scaleY = height / Math.max(1, target.scrollHeight)
+        next = target.firstElementChild
+      }
       if (!context) return
-      context.setTransform(ratio, 0, 0, ratio, 0, 0)
-      context.clearRect(0, 0, width, height)
+      const deadline = performance.now() + 6
       const bounds = target.getBoundingClientRect()
-      const scaleX = (width - 6) / Math.max(1, target.scrollWidth)
-      const scaleY = height / Math.max(1, target.scrollHeight)
-      const nodes = target.querySelectorAll<HTMLElement>("textarea, input:not([type=checkbox]), select, .rc-field-name, .rc-cache-estimate, .rc-identifiers, .rc-label-row, p, summary, [role=tab]")
-      for (const node of nodes) {
-        if (!node.getClientRects().length) continue
+      const originLeft = target.scrollLeft - bounds.left
+      const originTop = target.scrollTop - bounds.top
+      let visited = 0
+      let sampled = 0
+      let painted = 0
+      while (next && visited < 160 && sampled + maxPreviewChars <= 32768 && painted + maxPreviewLines <= 256 && performance.now() < deadline) {
+        const element = next
+        visited++
+        const hidden = element === track || element.hasAttribute("hidden") || element.getAttribute("aria-hidden") === "true"
+          || (element instanceof HTMLElement && element.style.display === "none")
+          || (element.parentElement instanceof HTMLDetailsElement && !element.parentElement.open && element.tagName !== "SUMMARY")
+        const candidate = !hidden && element instanceof HTMLElement && element.matches(previewSelector)
+        next = following(element, !hidden && !candidate)
+        if (!candidate) continue
+        const node = element as HTMLElement
+        // A zero rectangle rejects CSS-hidden content before style/value access.
         const rect = node.getBoundingClientRect()
         if (!rect.width || !rect.height) continue
         const style = getComputedStyle(node)
+        if (style.visibility === "hidden" || style.visibility === "collapse" || style.opacity === "0") continue
         const control = node instanceof HTMLTextAreaElement || node instanceof HTMLInputElement || node instanceof HTMLSelectElement
-        const value = control ? node.value : node.textContent ?? ""
-        if (!value.trim()) continue
         const fontSize = parseFloat(style.fontSize) || 13
         const lineHeight = parseFloat(style.lineHeight) || fontSize * 1.5
-        const left = rect.left - bounds.left + target.scrollLeft + (parseFloat(style.paddingLeft) || 0)
-        const top = rect.top - bounds.top + target.scrollTop + (parseFloat(style.paddingTop) || 0)
-        const available = Math.max(1, rect.width - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0))
-        const wrap = node instanceof HTMLTextAreaElement || !control
+        const insetLeft = (parseFloat(style.borderLeftWidth) || 0) + (parseFloat(style.paddingLeft) || 0)
+        const insetTop = (parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.paddingTop) || 0)
+        const left = rect.left + originLeft + insetLeft
+        const top = rect.top + originTop + insetTop
+        const available = Math.max(1, rect.width - insetLeft - (parseFloat(style.paddingRight) || 0) - (parseFloat(style.borderRightWidth) || 0))
+        const contentHeight = Math.max(0, rect.height - insetTop - (parseFloat(style.paddingBottom) || 0) - (parseFloat(style.borderBottomWidth) || 0))
+        if (!contentHeight) continue
+        const wrap = (!control || node instanceof HTMLTextAreaElement) && style.whiteSpace !== "pre" && style.whiteSpace !== "nowrap"
+          && !(node instanceof HTMLTextAreaElement && node.wrap === "off")
         const columns = Math.max(1, Math.floor(available / (fontSize * 0.58)))
-        context.font = `${Math.max(1.25, Math.min(4, fontSize * scaleX))}px ${style.fontFamily}`
+        const scrollTop = control ? node.scrollTop : 0
+        const scrollLeft = control ? node.scrollLeft : 0
+        const firstLine = Math.max(0, Math.floor(scrollTop / lineHeight))
+        const lines = Math.min(maxPreviewLines, Math.ceil(contentHeight / lineHeight) + 1)
+        // A large/expanded control may have more content than this sample. Never
+        // stretch its prefix over the unsampled area or read the entire value.
+        const limit = Math.min(maxPreviewChars, (Math.min(firstLine, maxPreviewLines) + lines) * (Math.min(columns, 512) + 2))
+        const value = previewText(node, limit)
+        sampled += value.length
+        if (!value.trim()) continue
+        context.save()
+        context.beginPath()
+        context.rect(3 + left * scaleX, top * scaleY, available * scaleX, contentHeight * scaleY)
+        context.clip()
+        context.translate(3 + left * scaleX, top * scaleY)
+        context.scale(scaleX, scaleY)
+        context.font = `${style.fontStyle} ${style.fontWeight} ${fontSize}px ${style.fontFamily}`
         context.fillStyle = style.color
         context.globalAlpha = .78
         let line = 0
-        for (const paragraph of value.replace(/\r/g, "").split("\n")) {
+        paragraphs: for (const paragraph of value.replace(/\r/g, "").split("\n")) {
           const chunks = wrap ? Math.max(1, Math.ceil(paragraph.length / columns)) : 1
           for (let chunk = 0; chunk < chunks; chunk++) {
-            // Textarea content is clipped to its own (auto-sized) control, like the real DOM.
-            if (line * lineHeight > rect.height) break
+            // Stop BOTH loops at the visible-height budget, not just this paragraph.
+            if (line >= firstLine + lines) break paragraphs
+            if (line++ < firstLine) continue
             const preview = wrap ? paragraph.slice(chunk * columns, (chunk + 1) * columns) : paragraph
-            context.fillText(preview, 3 + left * scaleX, (top + (line + .85) * lineHeight) * scaleY, Math.max(1, available * scaleX))
-            line++
+            context.fillText(preview, -scrollLeft, (line - .15) * lineHeight - scrollTop)
+            painted++
           }
         }
+        context.restore()
       }
-      context.globalAlpha = 1
-      updateViewport()
+      if (next) frame = requestAnimationFrame(draw)
     }
-    const schedule = () => { if (!frame) frame = requestAnimationFrame(draw) }
-    const mutations = new MutationObserver(schedule)
-    mutations.observe(target, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["class", "style", "open", "aria-selected"] })
+    const schedule = () => {
+      redraw = true
+      if (!frame) frame = requestAnimationFrame(draw)
+    }
     const resize = new ResizeObserver(schedule)
     resize.observe(target)
     resize.observe(track)
-    if (target.firstElementChild) resize.observe(target.firstElementChild)
-    target.addEventListener("scroll", updateViewport, { passive: true })
+    let content: Element | null = null
+    const observeContent = () => {
+      if (content === target.firstElementChild) return
+      if (content) resize.unobserve(content)
+      content = target.firstElementChild
+      if (content && content !== track) resize.observe(content)
+    }
+    observeContent()
+    const mutations = new MutationObserver((records) => {
+      const changed = records.some((record) => {
+        if (record.target === track || track.contains(record.target)) return false
+        return record.type !== "attributes" || (record.target as Element).getAttribute(record.attributeName!) !== record.oldValue
+      })
+      if (!changed) return
+      observeContent()
+      schedule()
+    })
+    // Textarea fitting repeatedly writes inline styles. Actual size changes are
+    // covered by ResizeObserver / rc-overview-update, not style-attribute churn.
+    mutations.observe(target, { subtree: true, childList: true, characterData: true, attributes: true, attributeOldValue: true, attributeFilter: ["class", "open", "aria-selected", "hidden", "aria-hidden"] })
+    const scroll = (event: Event) => {
+      if (event.target === target) updateViewport()
+      else if (event.target instanceof HTMLTextAreaElement) schedule()
+    }
+    target.addEventListener("scroll", scroll, { passive: true, capture: true })
     target.addEventListener("input", schedule)
     target.addEventListener("change", schedule)
     target.addEventListener("rc-overview-update", schedule)
@@ -102,7 +211,7 @@ export function ScrollOverview(props: { target: HTMLElement | undefined }) {
       cancelAnimationFrame(frame)
       mutations.disconnect()
       resize.disconnect()
-      target.removeEventListener("scroll", updateViewport)
+      target.removeEventListener("scroll", scroll, true)
       target.removeEventListener("input", schedule)
       target.removeEventListener("change", schedule)
       target.removeEventListener("rc-overview-update", schedule)

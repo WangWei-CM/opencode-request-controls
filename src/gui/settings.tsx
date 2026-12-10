@@ -2,7 +2,7 @@ import { createKeyed, createLatest, usePlugin } from "@opencode/plugin/gui"
 import { For, Show, createSignal, onCleanup } from "solid-js"
 import { Controls } from "../rpc"
 import type { Settings } from "../schema"
-import { draftRule, errorText, moveItem, settingsFromDraft, SettingsError, type RuleDraft } from "./helpers"
+import { draftNativeRetry, draftRule, errorText, moveItem, settingsFromDraft, SettingsError, type RuleDraft } from "./helpers"
 import { text, type CopyKey } from "./i18n"
 
 export function RequestSettings() {
@@ -42,6 +42,7 @@ function SettingsForm(props: { initial: Settings; reload(): void; saved(): void 
   const t = (key: CopyKey) => text(ctx.locale.locale(), key)
   const [enabled, setEnabled] = createSignal(props.initial.enabled)
   const [rules, setRules] = createSignal(props.initial.rules.map(draftRule))
+  const [retry, setRetry] = createSignal(draftNativeRetry(props.initial.nativeRetry))
   const [busy, setBusy] = createSignal(false)
   const [failure, setFailure] = createSignal("")
   const [notice, setNotice] = createSignal("")
@@ -60,11 +61,12 @@ function SettingsForm(props: { initial: Settings; reload(): void; saved(): void 
     setFailure("")
     setNotice("")
     try {
-      const settings = settingsFromDraft(enabled(), rules())
+      const settings = settingsFromDraft(enabled(), rules(), retry())
       const saved = await ctx.client.rpc(Controls).configure(settings, { signal })
       if (signal.aborted) return
       setEnabled(saved.enabled)
       setRules(saved.rules.map(draftRule))
+      setRetry(draftNativeRetry(saved.nativeRetry))
       props.saved()
       setNotice(t("settingsSaved"))
     } catch (error) {
@@ -76,6 +78,33 @@ function SettingsForm(props: { initial: Settings; reload(): void; saved(): void 
 
   return <form onSubmit={(event) => { event.preventDefault(); void save() }} aria-busy={busy()}>
     <fieldset disabled={busy()} class="rc-form-body">
+      <fieldset class="rc-rule">
+        <legend>{t("nativeRetry")}</legend>
+        <label class="rc-field"><span>{t("retryMode")}</span><select value={retry().mode} onChange={(event) => {
+          setRetry((value) => ({ ...value, mode: event.currentTarget.value as typeof value.mode }))
+          setNotice("")
+        }}>
+          <option value="default">{t("retryDefault")}</option>
+          <option value="immediate">{t("retryImmediate")}</option>
+          <option value="fixed">{t("retryFixed")}</option>
+          <option value="exponential">{t("retryExponential")}</option>
+          <option value="disabled">{t("retryDisabled")}</option>
+        </select></label>
+        <p class="rc-muted">{t("nativeRetryHint")}</p>
+        <Show when={retry().mode === "fixed" || retry().mode === "exponential"}>
+          <label class="rc-field"><span>{t("retryDelay")}</span><input type="text" inputMode="numeric" value={retry().delayMs} onInput={(event) => {
+            const delayMs = event.currentTarget.value
+            setRetry((value) => ({ ...value, delayMs })); setNotice("")
+          }} /></label>
+        </Show>
+        <Show when={retry().mode !== "default" && retry().mode !== "disabled"}>
+          <label class="rc-field"><span>{t("retryAttempts")}</span><input type="text" inputMode="numeric" value={retry().maxAttempts} onInput={(event) => {
+            const maxAttempts = event.currentTarget.value
+            setRetry((value) => ({ ...value, maxAttempts })); setNotice("")
+          }} /></label>
+          <p class="rc-muted">{t("retryAttemptsHint")}</p>
+        </Show>
+      </fieldset>
       <label class="rc-check rc-master"><input type="checkbox" checked={enabled()} onChange={(event) => { setEnabled(event.currentTarget.checked); setNotice("") }} /><span>{t("master")}</span></label>
       <Show when={rules().length === 0}><p class="rc-empty">{t("noRules")}</p></Show>
       <For each={rules().map((rule) => rule.id)}>{(id, index) => {

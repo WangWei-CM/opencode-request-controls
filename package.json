@@ -1,6 +1,6 @@
 {
   "name": "opencode-request-controls",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Request context controls and error recovery for OpenCode Desktop, installed as a standalone plugin.",
   "type": "module",
   "license": "MIT",
@@ -9,7 +9,7 @@
     "./gui-experimental": "./dist/gui-experimental.cjs",
     "./rpc": "./dist/rpc.js"
   },
-  "files": ["dist", "docs", "README.md", "VALIDATION.md", "LICENSE", "THIRD_PARTY_NOTICES.md"],
+  "files": ["dist", "docs", "README.md", "RELEASE_NOTES.md", "VALIDATION.md", "LICENSE", "THIRD_PARTY_NOTICES.md"],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/WangWei-CM/opencode-request-controls.git"
